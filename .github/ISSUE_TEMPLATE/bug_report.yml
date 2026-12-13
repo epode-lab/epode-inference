@@ -1,0 +1,12 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: textarea
+    attributes: {label: What happened, description: "The exact command or code, and the full error or wrong output."}
+    validations: {required: true}
+  - type: textarea
+    attributes: {label: Expected behaviour}
+  - type: input
+    attributes: {label: Environment, description: "GPU, driver, Python, PyTorch, Triton and vLLM versions; EPODE_* switches."}
+    validations: {required: true}

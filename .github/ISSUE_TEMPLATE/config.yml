@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Models, training, evaluation and weights access
+    url: https://github.com/epode-lab/epode/issues
+    about: Questions about the models themselves, and requests for research access to weights, belong in the epode repository.

@@ -1,0 +1,21 @@
+{
+ "tag": "odyssey_vllm_fp8_long",
+ "model": "odyssey-15b (HF-style export)",
+ "quant": "fp8",
+ "load_s": 65.7,
+ "prefill": {},
+ "decode": {
+  "bs8": {
+   "ms_per_step": 3.6,
+   "gen_tok_s": 2222.1
+  },
+  "bs32": {
+   "ms_per_step": 4.54,
+   "gen_tok_s": 7050.0
+  },
+  "bs64": {
+   "ms_per_step": 6.1,
+   "gen_tok_s": 10500.0
+  }
+ }
+}

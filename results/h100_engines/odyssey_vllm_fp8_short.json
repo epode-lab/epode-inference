@@ -1,0 +1,42 @@
+{
+ "tag": "odyssey_vllm_fp8",
+ "model": "odyssey-15b (HF-style export)",
+ "quant": "fp8",
+ "load_s": 123.0,
+ "prefill": {
+  "8x1024": {
+   "tok_s": 143118,
+   "sec": 0.057
+  },
+  "4x4096": {
+   "tok_s": 144872,
+   "sec": 0.113
+  }
+ },
+ "decode": {
+  "bs1": {
+   "ms_per_step": 3.07,
+   "gen_tok_s": 325.4
+  },
+  "bs8": {
+   "ms_per_step": 3.48,
+   "gen_tok_s": 2296.2
+  },
+  "bs32": {
+   "ms_per_step": 4.25,
+   "gen_tok_s": 7528.1
+  },
+  "bs64": {
+   "ms_per_step": 4.83,
+   "gen_tok_s": 13261.1
+  },
+  "bs128": {
+   "ms_per_step": 6.23,
+   "gen_tok_s": 20552.9
+  },
+  "bs256": {
+   "ms_per_step": 8.99,
+   "gen_tok_s": 28482.6
+  }
+ }
+}

@@ -1,0 +1,157 @@
+{
+ "shape": "8x1024",
+ "tok_s": 106971,
+ "busy_ms": 73.97,
+ "top": [
+  [
+   "void marlin_moe_wna16::Marlin<1125899906909960l, 1125899906843648l, 1125899906909960l, 112",
+   48,
+   24712
+  ],
+  [
+   "nvjet_sm90_tst_256x128_64x4_1x2_h_bz_coopA_TNT",
+   102,
+   15131
+  ],
+  [
+   "nvjet_sm90_tst_192x192_64x4_2x1_v_bz_coopB_TNN",
+   28,
+   12701
+  ],
+  [
+   "void cutlass::device_kernel<flash::enable_sm90_or_later<flash::FlashAttnFwdSm90<flash::Col",
+   26,
+   3725
+  ],
+  [
+   "_k_rms",
+   29,
+   3607
+  ],
+  [
+   "sm80_xmma_gemm_f32f32_f32f32_f32_tn_n_tilesize128x128x8_stage3_warpsize2x2x1_ffma_aligna4_",
+   24,
+   3179
+  ],
+  [
+   "_k_combine",
+   24,
+   3106
+  ],
+  [
+   "_k_prep_seq",
+   26,
+   2286
+  ],
+  [
+   "_k_dq8",
+   130,
+   1481
+  ],
+  [
+   "_k_gate_seq",
+   26,
+   1353
+  ],
+  [
+   "_k_silu_mul",
+   26,
+   850
+  ],
+  [
+   "void vllm::act_and_mul_kernel<c10::BFloat16, __nv_bfloat162, &(c10::BFloat16 vllm::silu_ke",
+   24,
+   548
+  ],
+  [
+   "void vllm::moe::moe_align_block_size_kernel<int>(int const*, int*, int*, int*, int*, int, ",
+   24,
+   186
+  ],
+  [
+   "void vllm::moe::count_and_sort_expert_tokens_kernel<int>(int const*, int*, int*, int*, uns",
+   24,
+   183
+  ],
+  [
+   "sm80_xmma_gemm_f32f32_f32f32_f32_tn_n_tilesize128x128x8_stage3_warpsize2x2x1_ffma_aligna4_",
+   24,
+   165
+  ],
+  [
+   "_k_route",
+   24,
+   162
+  ],
+  [
+   "Memset (Device)",
+   104,
+   102
+  ],
+  [
+   "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+   1,
+   89
+  ],
+  [
+   "_k_lin8",
+   1,
+   84
+  ],
+  [
+   "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::Tenso",
+   3,
+   78
+  ],
+  [
+   "void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<float, float, ",
+   3,
+   69
+  ],
+  [
+   "void flash::prepare_varlen_num_blocks_kernel<1, false>(int, int, int, int const*, int cons",
+   26,
+   63
+  ],
+  [
+   "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+   26,
+   54
+  ],
+  [
+   "void (anonymous namespace)::elementwise_kernel_with_index<int, at::native::arange_cuda_out",
+   26,
+   26
+  ],
+  [
+   "void at::native::vectorized_gather_kernel<16, long>(char*, char*, long*, int, long, long, ",
+   1,
+   11
+  ],
+  [
+   "void at::native::index_elementwise_kernel<128, 4, at::native::gpu_index_kernel<at::native:",
+   1,
+   6
+  ],
+  [
+   "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl<at::native::(anony",
+   2,
+   4
+  ],
+  [
+   "_k_softcap",
+   1,
+   4
+  ],
+  [
+   "void (anonymous namespace)::elementwise_kernel_with_index<int, at::native::arange_cuda_out",
+   3,
+   3
+  ],
+  [
+   "void at::native::vectorized_elementwise_kernel<4, at::native::reciprocal_kernel_cuda(at::T",
+   2,
+   3
+  ]
+ ]
+}

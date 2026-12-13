@@ -15,39 +15,57 @@ we found (FP8 weights, FP8 KV cache, JIT kernels enabled). Numbers are ms per de
 
 | Batch | A40 (48 GB): Odyssey | A40: Qwen2.5-7B vLLM | RTX 4090 (24 GB): Odyssey | RTX 4090: Qwen2.5-7B vLLM | H100 SXM: Odyssey | H100 SXM: Qwen2.5-7B vLLM |
 |--:|--:|--:|--:|--:|--:|--:|
-| 1 | **4.79** | 14.63 | **2.89** | 11.04 | **2.64** | 4.03 |
-| 8 | **7.63** | 14.98 | **4.64** | 11.22 | **3.08** | 4.22 |
-| 32 | **11.23** | 16.37 | **7.14** | 12.09 | **4.19** | 4.72 |
-| 64 | **16.06** | 19.62 | **9.48** | 13.26 | 5.14 | **4.88** |
-| 128 | **23.03** | 34.14 | **13.62** | 16.50 | 7.05 | **6.30** |
-| 256 | **35.49** | 65.05 | **20.68** | 24.31 | 10.20 | **8.32** |
+| 1 | **4.79** | 14.63 | **2.89** | 11.04 | **2.63** | 4.03 |
+| 8 | **7.63** | 14.98 | **4.59** | 11.22 | **2.99** | 4.22 |
+| 32 | **11.23** | 16.37 | **7.13** | 12.09 | **4.04** | 4.72 |
+| 64 | **16.06** | 19.62 | **9.13** | 13.26 | **4.74** | 4.88 |
+| 128 | **23.03** | 34.14 | **12.35** | 16.50 | **5.97** | 6.30 |
+| 256 | **35.49** | 65.05 | **17.34** | 24.31 | 8.7–9.0 | **8.32** |
 
 4096-token prompts:
 
 | Batch | A40: Odyssey | A40: vLLM | RTX 4090: Odyssey | RTX 4090: vLLM | H100: Odyssey | H100: vLLM |
 |--:|--:|--:|--:|--:|--:|--:|
-| 8 | **9.25** | 16.63 | **5.24** | 12.23 | **3.29** | 4.52 |
-| 32 | **14.36** | 23.06 | **8.78** | 16.44 | **4.66** | 5.83 |
-| 64 | **22.04** | 32.67 | **12.23** | 21.46 | **5.96** | 7.17 |
+| 8 | **9.25** | 16.63 | **5.15** | 12.23 | **3.14** | 4.52 |
+| 32 | **14.36** | 23.06 | **8.76** | 16.44 | **4.47** | 5.83 |
+| 64 | **22.04** | 32.67 | **11.93** | 21.46 | **5.82** | 7.17 |
 
-Other numbers:
+The A40 column is the first release of the engine; the RTX 4090 and H100 columns are this version (`EPODE_DEPLOY=1`). The H100 at
+batch 256 is the one place where vLLM is still ahead (4–7 %, two alternating runs each).
 
-- **Prefill.** On the A40, 8 × 1024 tokens run at 20,476 tokens / s against 5,666 for vLLM; on the H100, about 90,000 against 59,864.
-- **Memory.** Weights take 8.1 GiB on the A40, against 8.2 GiB for Qwen2.5-7B in FP8. Peak memory on the RTX 4090 is 15.6 GiB at
-  batch 256 and 18.9 GiB for 64 × 4096-token prompts. The 4090 loads the BF16 checkpoint in CPU memory and quantizes it layer by
-  layer (`EPODE_LOAD_CPU=1`).
-- **Stock `transformers`.** On the same model, the engine is 6–13× faster than eager decoding (batch 1: 63.4 → 4.8 ms) and needs
-  3.5× less memory (28.2 → 8.1 GiB).
+### Other engines, same H100
+
+The same Odyssey checkpoint in vLLM (a port of the model, [`engines/vllm/`](engines/vllm)) and in llama.cpp, and Qwen2.5-7B in SGLang:
+
+| ms per decode step | Batch 1 | 8 | 32 | 64 | 128 | 256 | Prefill (tokens / s, 8 × 1024) |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| **Odyssey, this engine** | **2.63** | **2.99** | **4.04** | **4.74** | **5.97** | 8.7–9.0 | 107,000 |
+| Odyssey, vLLM (FP8 weights and activations, FP8 KV) | 3.07 | 3.48 | 4.25 | 4.83 | 6.23 | 8.99 | **143,118** |
+| Odyssey, llama.cpp Q4_K_M | 2.58 | | | | | | 16,053 (512) |
+| Qwen2.5-7B, vLLM FP8 + FP8 KV | 4.03 | 4.22 | 4.72 | 4.88 | 6.30 | **8.32** | 59,864 |
+| Qwen2.5-7B, SGLang FP8 + FP8 KV | 4.29 | 4.59 | 4.86 | 5.62 | 6.78 | 9.82 | 63,551 |
+
+- On the same model, this engine decodes 1.17× faster than vLLM at batch 1–8 and 1–5 % faster at batch 32–256, with experts in
+  4 bits (vLLM keeps them in 8).
+- vLLM prefills the same model 1.3× faster: it runs every GEMM, experts included, with FP8 activations on Hopper's FP8 tensor cores.
+  Here prefill keeps BF16 activations (dequantized INT8 weights, cuBLAS) and 4-bit Marlin experts; the experts are a third of the
+  prefill time.
+
+### Memory and loading
+
+- Weights take 8.1 GiB on the A40, against 8.2 GiB for Qwen2.5-7B in FP8. Peak memory on the RTX 4090 is 15.8 GiB at batch 256 and
+  19.1 GiB for 64 × 4096-token prompts.
+- The RTX 4090 loads the BF16 checkpoint in CPU memory and quantizes it layer by layer (`EPODE_LOAD_CPU=1`). The prompt's KV cache is
+  quantized to INT8 group by group as prefill runs.
+- **Stock `transformers`.** On the same model, the engine is 6–13× faster than eager decoding (batch 1: 63.4 → 4.8 ms on the A40) and
+  needs 3.5× less memory (28.2 → 8.1 GiB).
 
 The speed comes from two sources:
 - **The model.** Each token reads 1.87B parameters, not 7B.
 - **The kernels.** Without them the same model is 13× slower.
 
-On the H100 at batch 64–256 vLLM is still faster. Almost all 80 experts are read every step, and vLLM's Hopper FP8 GEMMs are very
-efficient there; work on this is in progress (see [BENCHMARKS.md](BENCHMARKS.md#h100-at-large-batch)).
-
-**llama.cpp.** The model also runs in llama.cpp, on CPUs, Macs and other GPUs; Q4_K_M is 9.2 GB at +0.4 % perplexity. See
-[llama_cpp/](llama_cpp/README.md).
+**llama.cpp.** The model also runs in llama.cpp, on CPUs, Macs and other GPUs: Q4_K_M is 9.2 GB at +0.4 % perplexity, and 2.0–3.1×
+faster than Qwen2.5-7B in the same build (RTX 4090, Apple M4). See [llama_cpp/](llama_cpp/README.md).
 
 ## Quality of the deployment configuration
 
@@ -79,6 +97,9 @@ the one consistent loss.
 | Tied embedding / LM head | INT8 only (no BF16 copy kept) | Same W8A16 kernel; rows dequantized on lookup |
 | KV cache | INT8, one scale per (sequence, KV head, position) | Fused decode attention |
 | KV cache of the 19 sliding-window layers | Ring buffer of 1,024 positions | Exact |
+| Decode GEMMs at batch ≥ 64 | INT8 activations (one scale per row, written by the preceding norm / merge / SwiGLU kernel) | INT8 tensor cores, exact int32 sums |
+| Top-2 expert sum | fp32, inside the combine kernel | |
+| Prompt attention on Hopper | FlashAttention-3 (vLLM's build) when the prompt has no padding | Exact up to bf16 rounding |
 | Decode step | One CUDA graph per call; temperature sampling inside the graph (Gumbel-max) | |
 | Long prompts | Prefilled in row groups of ≤ 32,768 tokens | Exact |
 
@@ -114,7 +135,10 @@ bash bench/run_all.sh /path/to/odyssey15b.pt /path/to/tokenizer.json /path/to/he
 
 ## Limits
 
-- Measured on A40 (sm_86), RTX 4090 (sm_89) and H100 SXM (sm_90). The decode GEMM tiles come from per-GPU tables (`LIN8_TABLES`,
+- Measured on A40 (sm_86), RTX 4090 (sm_89) and H100 SXM (sm_90).
+- Perplexity on held-out text, against BF16: +0.19 % for the deployment configuration's prompt path; INT8 activations, used only when
+  decoding at batch ≥ 64, add at most 0.14 % (measured with them on every linear).
+- The decode GEMM tiles come from per-GPU tables (`LIN8_TABLES`,
   swept with `bench/lin8_sweep.py`); other GPUs use generic tiles.
 - The Marlin MoE kernel reduces with atomic adds above batch 1. Repeated runs agree 100 % at batch 1, but only about 82–93 % of
   greedy tokens at batch 8–32. Quality is unaffected.

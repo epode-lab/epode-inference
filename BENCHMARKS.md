@@ -135,7 +135,27 @@ Tried for the linears:
 | vLLM Machete (Hopper mixed-input GEMM, INT8) | 1.6–2.5× slower | about this engine | 1.3–1.7× faster than this engine | 0.27 % |
 | FP8 activations × FP8 weights (`torch._scaled_mm`) | slower | faster | 1.6× faster | 2.6 % |
 
-FP8 activations add 2.6 % relative error per linear, far above the other two, so they stay off (`EPODE_W8A8_MIN`, default 0).
-Work in progress: attention tiles, the Marlin block size (above 8 tokens per expert, an expert's weights are read twice),
-summing the top-2 expert rows inside the combine kernel, and a 3xTF32 tensor-core router (`EPODE_MARLIN_NOSUM`, `EPODE_ROUTER_TC`,
-both off until checked).
+FP8 activations add 2.6 % relative error per linear, so they stay off (`EPODE_W8A8_MIN`, default 0); INT8 activations were used
+instead (section 8).
+These were addressed next; see section 8.
+
+## 8. Large batch and prefill on the H100 (this version)
+
+- **INT8 activations at batch ≥ 64.** Each row is quantized to INT8 (absmax / 127) and the decode GEMMs run on the INT8 tensor
+  cores with exact int32 sums (`_k_lin8a8`). Against the W8A16 kernel: 2.0–2.3× faster per GEMM at batch 256. Perplexity with INT8
+  activations on every linear: +0.14 % (FP8 e4m3 activations: +0.23 %, and 2.6 % relative error per GEMM in the micro-benchmark).
+- **No separate quantization kernels.** The INT8 copy of each activation row is written by the kernel that produces the row: the
+  RMSNorm / combine kernels (attention and shared-expert inputs, head), the attention-output merge (one program per row, all heads),
+  and SwiGLU. Batch 64 / 128: 5.14 → 4.74 / 7.05 → 5.97 ms.
+- **Top-2 expert rows summed in the combine kernel** (fp32) instead of vLLM's bf16 sum kernel: −0.3 ms at batch 256.
+- **Decode attention tiles for batch ≥ 128** (32 slots, 2 warps): −10 % per layer at 256 × 640.
+- **Prefill.** Benchmarks now keep only the last position's logits, as a server prefill does (−8 %). FlashAttention-3 for unpadded
+  prompts, with q / k / v written directly in its layout: attention 9.0 → 3.7 ms per 8 × 1024 prompt, 103,015 → 106,971 tokens / s.
+  INT8 x INT8 GEMMs do not help prefill on the H100: at 8,192 rows `torch._int_mm` is no faster than dequantize + BF16 cuBLAS (which
+  is already near the BF16 peak).
+
+Tried and dropped: a 3xTF32 tensor-core router GEMM (52 µs per call vs 5–11 µs for cuBLAS fp32), Machete for the INT8 linears
+(slower than the swept Triton tiles below batch 128 and needs a second weight copy).
+
+Determinism: above batch 1 the Marlin MoE kernel reduces with atomics. At batch 64, two runs of the same code agree on about 60 % of
+64 greedy tokens (the first token always agrees); the same holds between this version and the previous one.

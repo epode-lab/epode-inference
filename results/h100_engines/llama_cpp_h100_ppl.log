@@ -1,0 +1,8 @@
+21:20:13 bf16 Final estimate: PPL = 6.9278 +/- 0.10031 size 30263408576
+21:20:28 Q8_0 Final estimate: PPL = 6.9281 +/- 0.10028 size 16089937920
+21:20:43 Q6_K Final estimate: PPL = 6.9313 +/- 0.10038 size 12428457984
+21:20:57 Q5_K_M Final estimate: PPL = 6.9422 +/- 0.10054 size 10740160512
+21:21:10 Q4_K_M Final estimate: PPL = 6.9565 +/- 0.10063 size 9151174656
+21:21:23 Q4_0 Final estimate: PPL = 6.9849 +/- 0.10078 size 8582658048
+21:21:35 Q3_K_M Final estimate: PPL = 7.0312 +/- 0.10198 size 7267620864
+LCPP_EVAL_DONE

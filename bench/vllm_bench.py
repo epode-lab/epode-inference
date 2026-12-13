@@ -8,6 +8,9 @@ QUANT: '' (bf16) or 'fp8' (FP8 weights; W8A16 Marlin on sm_86). KV8=1 adds an FP
 NO_PREFILL=1 skips the prefill shapes.
 """
 import json, os, sys, time, random
+if os.environ.get('EPODE_VLLM'):          # path of engines/vllm/epode_vllm.py: serve Odyssey itself (registered in this process)
+    os.environ.setdefault('VLLM_ENABLE_V1_MULTIPROCESSING', '0'); sys.path.insert(0, os.path.dirname(os.environ['EPODE_VLLM']))
+    __import__('epode_vllm').register()
 from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
 M, TAG, OUT = sys.argv[1], sys.argv[2], sys.argv[3]; Q = sys.argv[4] if len(sys.argv) > 4 else ''

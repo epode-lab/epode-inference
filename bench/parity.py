@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """parity.py CKPT CONFIG TOKENIZER TEXT_DIR OUT_JSON - greedy tokens of the fast decode path (64 new tokens, batch 1 for four
-prompts and one batch of 8), to compare two versions of the code token by token."""
+prompts, and batches PAR_BS, default 8), to compare two versions of the code token by token."""
 import glob
 import json
 import os
@@ -26,8 +26,9 @@ with torch.no_grad():
         x = ids[5000 * i:5000 * i + 300].view(1, -1).cuda()
         y = model.generate(input_ids=x, attention_mask=torch.ones_like(x), max_new_tokens=64, do_sample=False, pad_token_id=0, eos_token_id=-1)
         res[f"bs1_{i}"] = y[0, 300:].tolist()
-    x = ids[40000:40000 + 8 * 300].view(8, 300).cuda()
-    y = model.generate(input_ids=x, attention_mask=torch.ones_like(x), max_new_tokens=64, do_sample=False, pad_token_id=0, eos_token_id=-1)
-    res["bs8"] = y[:, 300:].tolist()
+    for nb in [int(v) for v in os.environ.get("PAR_BS", "8").split(",")]:
+        x = ids[40000:40000 + nb * 300].view(nb, 300).cuda()
+        y = model.generate(input_ids=x, attention_mask=torch.ones_like(x), max_new_tokens=64, do_sample=False, pad_token_id=0, eos_token_id=-1)
+        res[f"bs{nb}"] = y[:, 300:].tolist()
 json.dump(res, open(out, "w"))
 print("PARITY_SAVED", out)

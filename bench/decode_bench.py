@@ -4,7 +4,7 @@
 Prompts are real text (every *.jsonl file in TEXT_DIR, field "text"), DEC_T tokens long (default 512).
 Decode time per step = (t(generate 129 new tokens) - t(generate 1 new token)) / 128, so prefill is excluded; best of two.
 Batch sizes: DEC_BS (default 1,8,32,64,128,256); peak GPU memory per batch size, out-of-memory recorded as oom.
-Prefill: forward over 8 x 1024 tokens, tokens / s.
+Prefill: forward over 8 x 1024 tokens with the last position's logits only (as a server prefill and vLLM's), tokens / s.
 """
 import glob
 import json
@@ -45,11 +45,11 @@ res = dict(env={k: v for k, v in os.environ.items() if k.startswith("EPODE_")}, 
 with torch.no_grad():
     x = batch(8, 1024, 1000)
     for _ in range(2):
-        model(input_ids=x)
+        model(input_ids=x, logits_to_keep=1)
     torch.cuda.synchronize()
     t = time.time()
     for _ in range(3):
-        model(input_ids=x)
+        model(input_ids=x, logits_to_keep=1)
     torch.cuda.synchronize()
     res["prefill"]["8x1024_tok_s"] = round(3 * 8 * 1024 / (time.time() - t))
 T = int(os.environ.get("DEC_T", "512"))

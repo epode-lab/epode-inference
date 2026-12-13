@@ -1,0 +1,43 @@
+{
+ "tag": "qwen25_7b_sglang_fp8",
+ "model": "Qwen/Qwen2.5-7B",
+ "quant": "fp8",
+ "engine": "sglang 1.0.0",
+ "load_s": 65.0,
+ "prefill": {
+  "8x1024": {
+   "tok_s": 63551,
+   "sec": 0.129
+  },
+  "4x4096": {
+   "tok_s": 61553,
+   "sec": 0.266
+  }
+ },
+ "decode": {
+  "bs1": {
+   "ms_per_step": 4.29,
+   "gen_tok_s": 233.3
+  },
+  "bs8": {
+   "ms_per_step": 4.59,
+   "gen_tok_s": 1741.1
+  },
+  "bs32": {
+   "ms_per_step": 4.86,
+   "gen_tok_s": 6579.1
+  },
+  "bs64": {
+   "ms_per_step": 5.62,
+   "gen_tok_s": 11378.9
+  },
+  "bs128": {
+   "ms_per_step": 6.78,
+   "gen_tok_s": 18870.7
+  },
+  "bs256": {
+   "ms_per_step": 9.82,
+   "gen_tok_s": 26082.2
+  }
+ }
+}

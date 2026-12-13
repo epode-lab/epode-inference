@@ -78,8 +78,13 @@ prompt, 128 generated tokens.
 | RTX 4090, all layers on the GPU | Q4_K_M | **363.6** (2.0×) | 183.9 | **20,039** | 12,999 |
 | RTX 4090, all layers on the GPU | Q8_0 | **279.1** (2.4×) | 114.7 | **16,954** | 13,700 |
 | CPU only, 16 threads (Xeon, 4090 pod) | Q4_K_M | **48.5** (3.0×) | 16.2 | **246** (128-token prompt) | 91 |
+| Apple M4, 16 GB (Metal) | Q4_K_M | **63.6** (3.1×) | 20.2 | **737** | 224 |
+| Apple M4, 16 GB (Metal) | Q3_K_M | 59.4 | | 716 | |
+| Apple M4, CPU only, 4 threads | Q4_K_M | **27.5** (1.8×) | 15.4 | 50 (128-token prompt) | **65** |
 
 The gap is widest on the CPU, where generation is limited by memory bandwidth. Odyssey reads about 1 GB of Q4_K_M weights per
 token (1.87B active parameters); Qwen2.5-7B reads 4.4 GB.
 
-Apple-silicon numbers follow.
+On the Mac the 4-bit file is the better choice: Q3_K_M saves 1.9 GB but generates slower (more work to unpack each weight). With
+4 CPU threads and no GPU, prompt processing is slower than the dense model's: a long prompt touches all 80 experts, and four threads
+do not hide that; generation is still 1.8× faster.

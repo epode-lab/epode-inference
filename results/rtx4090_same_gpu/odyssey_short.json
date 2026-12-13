@@ -1,0 +1,53 @@
+{
+ "env": {
+  "EPODE_LOAD_CPU": "1",
+  "EPODE_DEPLOY": "1",
+  "EPODE_FP8": "1",
+  "EPODE_FP8_PREFILL": "1",
+  "EPODE_W8_INT8": "1",
+  "EPODE_W8_OFFLOAD": "1",
+  "EPODE_W8_HEAD": "1",
+  "EPODE_EMB8": "1",
+  "EPODE_KV_RING": "1",
+  "EPODE_KV8": "1",
+  "EPODE_MARLIN_EXP": "4",
+  "EPODE_MARLIN_ZP": "1",
+  "EPODE_LIN8M_CFG": "{\"BM\": 64, \"BN\": 64, \"BK\": 128, \"W\": 8, \"S\": 3}"
+ },
+ "prefill": {
+  "8x1024_tok_s": 32402
+ },
+ "decode": {
+  "bs1": {
+   "ms_per_step": 3.07,
+   "gen_tok_s": 325.3,
+   "peak_gib": 8.52
+  },
+  "bs8": {
+   "ms_per_step": 4.68,
+   "gen_tok_s": 1709.9,
+   "peak_gib": 9.04
+  },
+  "bs32": {
+   "ms_per_step": 7.14,
+   "gen_tok_s": 4480.6,
+   "peak_gib": 10.77
+  },
+  "bs64": {
+   "ms_per_step": 9.48,
+   "gen_tok_s": 6753.4,
+   "peak_gib": 13.08
+  },
+  "bs128": {
+   "ms_per_step": 13.62,
+   "gen_tok_s": 9398.0,
+   "peak_gib": 13.93
+  },
+  "bs256": {
+   "ms_per_step": 20.68,
+   "gen_tok_s": 12380.5,
+   "peak_gib": 15.64
+  }
+ },
+ "weights_gib": 8.42
+}

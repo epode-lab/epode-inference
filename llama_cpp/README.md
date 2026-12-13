@@ -1,0 +1,71 @@
+# Odyssey 15B in llama.cpp
+
+Odyssey 15B runs in [llama.cpp](https://github.com/ggml-org/llama.cpp) as architecture `epode`. Quantized GGUF files run on a CPU, a
+Mac (Metal) or any GPU llama.cpp supports. The 4-bit file is 9.2 GB, and each token reads about 1 GB of weights (1.87B active
+parameters).
+
+## What the patch adds
+
+[`llama.cpp-epode.patch`](llama.cpp-epode.patch) applies to llama.cpp commit `261cd49`. It adds one model file,
+`src/models/epode.cpp`, plus five registration lines. It reuses llama.cpp's existing parts for:
+
+- gated attention (sigmoid gate before the output projection);
+- q/k RMSNorm;
+- interleaved sliding-window / global attention with separate RoPE bases;
+- the sigmoid router with a selection bias, normalized top-2 weights and one shared expert;
+- leading dense layers.
+
+It adds what llama.cpp did not have:
+
+- **Value residual.** Every layer after the first mixes in the first layer's values,
+  `v = (1 - λ) v + λ v₀`, with λ per layer stored in the GGUF as `epode.attention.value_residual_lambda`.
+- **Final logit softcap** (30).
+- **A per-layer window table.** Every fourth layer and the last are global.
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp && git checkout 261cd49
+git apply /path/to/llama.cpp-epode.patch
+cmake -B build -DGGML_CUDA=ON          # or -DGGML_METAL=ON on a Mac, or neither for CPU only
+cmake --build build -j --target llama-cli llama-quantize llama-perplexity llama-bench
+```
+
+## Converting and quantizing
+
+```bash
+python convert_odyssey_to_gguf.py odyssey15b.pt ../epode_infer/config_odyssey15b.json tokenizer.json odyssey15b-bf16.gguf \
+    --gguf-py /path/to/llama.cpp/gguf-py
+llama.cpp/build/bin/llama-quantize odyssey15b-bf16.gguf odyssey15b-Q4_K_M.gguf Q4_K_M
+llama.cpp/build/bin/llama-cli -m odyssey15b-Q4_K_M.gguf -p "The capital of Kenya is" -n 64 --temp 0
+```
+
+The tokenizer is byte-level BPE with the Qwen2 pre-tokenizer pattern. `<|eot|>` (id 0) ends every training document. Prompts start
+without a BOS token.
+
+## Correctness
+
+[`ref_ppl.py`](ref_ppl.py) scores the same held-out text with the PyTorch reference, exactly as `llama-perplexity` does: 64 chunks
+of 1,024 tokens, second half of each chunk scored, 32,704 tokens.
+
+| | Perplexity |
+|---|--:|
+| PyTorch reference (BF16) | 6.9286 |
+| llama.cpp, BF16 GGUF (H100) | 6.9278 ± 0.100 |
+
+Greedy continuations agree, e.g. "The capital of Kenya is Nairobi. It is the largest city in Kenya and the country's economic,
+cultural, and political center."
+
+## Quantizations
+
+Same text and scoring. Speed: `llama-bench` on one H100 SXM, all layers on the GPU, one sequence.
+
+| File | Size | Perplexity | vs BF16 | Generation (tokens / s) | Prompt (tokens / s) |
+|---|--:|--:|--:|--:|--:|
+| BF16 | 30.3 GB | 6.9278 | | 243 | 11,794 |
+| Q8_0 | 16.1 GB | 6.9281 | +0.004 % | 352 | 17,893 |
+| Q6_K | 12.4 GB | 6.9313 | +0.05 % | 364 | 15,199 |
+| Q5_K_M | 10.7 GB | 6.9422 | +0.21 % | 369 | 16,054 |
+| **Q4_K_M** | **9.2 GB** | **6.9565** | **+0.41 %** | **388** | **16,053** |
+| Q4_0 | 8.6 GB | 6.9849 | +0.82 % | 413 | 16,138 |
+| Q3_K_M | 7.3 GB | 7.0312 | +1.49 % | 393 | 15,996 |
+
+CPU-only and Apple-silicon numbers, and a same-machine comparison with a dense 7B model, follow.

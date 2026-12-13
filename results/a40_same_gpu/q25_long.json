@@ -1,0 +1,21 @@
+{
+ "tag": "q25l",
+ "model": "Qwen/Qwen2.5-7B",
+ "quant": "fp8",
+ "load_s": 30.7,
+ "prefill": {},
+ "decode": {
+  "bs8": {
+   "ms_per_step": 16.63,
+   "gen_tok_s": 481.2
+  },
+  "bs32": {
+   "ms_per_step": 23.06,
+   "gen_tok_s": 1387.7
+  },
+  "bs64": {
+   "ms_per_step": 32.67,
+   "gen_tok_s": 1959.0
+  }
+ }
+}

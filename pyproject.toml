@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "epode-infer"
+version = "0.1.0"
+description = "Single-GPU inference for Epode language models (Odyssey 15B): fused Triton decode, 4-bit experts, INT8 weights and KV cache"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.8", "triton>=3.4", "transformers>=4.56"]
+
+[project.optional-dependencies]
+marlin = ["vllm>=0.34"]
+
+[project.urls]
+Homepage = "https://github.com/epode-lab/epode-inference"
+Models = "https://github.com/epode-lab/epode"
+
+[tool.setuptools]
+packages = ["epode_infer"]
+
+[tool.setuptools.package-data]
+epode_infer = ["*.json"]

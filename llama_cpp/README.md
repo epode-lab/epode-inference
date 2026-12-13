@@ -68,4 +68,18 @@ Same text and scoring. Speed: `llama-bench` on one H100 SXM, all layers on the G
 | Q4_0 | 8.6 GB | 6.9849 | +0.82 % | 413 | 16,138 |
 | Q3_K_M | 7.3 GB | 7.0312 | +1.49 % | 393 | 15,996 |
 
-CPU-only and Apple-silicon numbers, and a same-machine comparison with a dense 7B model, follow.
+## Against a dense 7B model, same llama.cpp build
+
+Qwen2.5-7B converted with llama.cpp's own `convert_hf_to_gguf.py` and quantized the same way. `llama-bench`, one sequence, 512-token
+prompt, 128 generated tokens.
+
+| Machine | File | Odyssey 15B: generation (tokens / s) | Qwen2.5-7B: generation | Odyssey: prompt | Qwen2.5-7B: prompt |
+|---|---|--:|--:|--:|--:|
+| RTX 4090, all layers on the GPU | Q4_K_M | **363.6** (2.0×) | 183.9 | **20,039** | 12,999 |
+| RTX 4090, all layers on the GPU | Q8_0 | **279.1** (2.4×) | 114.7 | **16,954** | 13,700 |
+| CPU only, 16 threads (Xeon, 4090 pod) | Q4_K_M | **48.5** (3.0×) | 16.2 | **246** (128-token prompt) | 91 |
+
+The gap is widest on the CPU, where generation is limited by memory bandwidth. Odyssey reads about 1 GB of Q4_K_M weights per
+token (1.87B active parameters); Qwen2.5-7B reads 4.4 GB.
+
+Apple-silicon numbers follow.

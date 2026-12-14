@@ -78,6 +78,7 @@ Apple M4, 16 GB, Metal, instruct models, Q4_K_M, `llama-bench`, one sequence, 51
 |---|--:|--:|--:|--:|
 | Note 0.5B | **329** | 289 | **7,933** | 5,876 |
 | Verse 1B | **201** | 181 | **3,572** | 2,724 |
+| Canto 3.3B | **74** | 66 | **1,039** | 754 |
 
 Flash attention (`-fa 1`) is faster for every model on the Mac.
 

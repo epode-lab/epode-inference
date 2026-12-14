@@ -83,10 +83,10 @@ index 57d3a03..a057acb 100644
          case LLM_ARCH_QWEN3NEXT:
 diff --git a/src/models/epode.cpp b/src/models/epode.cpp
 new file mode 100644
-index 0000000..fbcfd95
+index 0000000..1cae938
 --- /dev/null
 +++ b/src/models/epode.cpp
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,224 @@
 +#include "models.h"
 +
 +// Epode (Odyssey 15B): pre-norm decoder with gated attention (sigmoid gate before the output projection), per-head q/k RMSNorm,
@@ -103,6 +103,7 @@ index 0000000..fbcfd95
 +    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale, false);
 +    ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm, false);
 +    ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING,     hparams.f_final_logit_softcapping, false);
++    ml.get_key(LLM_KV_EMBEDDING_SCALE,             hparams.f_embedding_scale,         false);   // absent: sqrt(n_embd)
 +    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa, false);
 +    ml.get_key_or_arr(LLM_KV_ATTENTION_VALUE_RESIDUAL_LAMBDA, hparams.vres_lambda, hparams.n_layer(), false);
 +
@@ -187,7 +188,8 @@ index 0000000..fbcfd95
 +    ggml_tensor * cur;
 +    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
 +
-+    inpL = ggml_scale(ctx0, inpL, sqrtf(float(n_embd)));
++    // input embeddings scaled by epode.embedding_scale when the GGUF sets it (Canto 3.3B: 1.0), else by sqrt(n_embd)
++    inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale > 0.0f ? hparams.f_embedding_scale : sqrtf(float(n_embd)));
 +    cb(inpL, "inp_embd_scaled", -1);
 +
 +    ggml_tensor * inp_pos     = build_inp_pos();

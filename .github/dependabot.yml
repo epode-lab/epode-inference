@@ -1,0 +1,7 @@
+version: 2
+updates:
+  # keeps the versions of the GitHub Actions used in CI current (opens a pull request when one is outdated)
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

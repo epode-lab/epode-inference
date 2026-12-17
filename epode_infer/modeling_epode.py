@@ -1575,6 +1575,35 @@ class Block(nn.Module):
 
 
 
+# Generation options and their neutral values. The fast greedy / temperature path (EPODE_FAST_GEN) implements none of them, so a call
+# that sets any of them to a non-neutral value goes to transformers' generate instead of having the option ignored.
+_HF_ONLY_OPTIONS = {
+    'logits_processor': None, 'repetition_penalty': 1.0, 'no_repeat_ngram_size': 0, 'encoder_repetition_penalty': 1.0,
+    'top_k': None, 'top_p': 1.0, 'min_p': None, 'typical_p': 1.0, 'epsilon_cutoff': 0.0, 'eta_cutoff': 0.0,
+    'min_length': 0, 'min_new_tokens': None, 'bad_words_ids': None, 'suppress_tokens': None, 'begin_suppress_tokens': None,
+    'sequence_bias': None, 'forced_bos_token_id': None, 'forced_eos_token_id': None, 'prefix_allowed_tokens_fn': None,
+    'stop_strings': None, 'exponential_decay_length_penalty': None, 'renormalize_logits': False, 'guidance_scale': None,
+    'watermarking_config': None, 'output_scores': False, 'output_logits': False, 'return_dict_in_generate': False,
+    'generation_config': None, 'assistant_model': None, 'prompt_lookup_num_tokens': None,
+}
+
+
+def fast_path_supports(kw):
+    """True when none of the options in ``kw`` needs transformers' generate (unset or at its neutral value)."""
+    for k, neutral in _HF_ONLY_OPTIONS.items():
+        v = kw.get(k)
+        if v is None or v == neutral:
+            continue
+        if k == 'logits_processor' and len(v) == 0:
+            continue
+        if k == 'top_k' and v == 0:
+            continue
+        if k == 'min_p' and v == 0:
+            continue
+        return False
+    return True
+
+
 class EpodeForCausalLM(PreTrainedModel, GenerationMixin):
     config_class = EpodeConfig
     _no_split_modules = ['Block']
@@ -1871,6 +1900,9 @@ class EpodeForCausalLM(PreTrainedModel, GenerationMixin):
     @torch.no_grad()
     def generate(s, input_ids=None, attention_mask=None, max_length=None, max_new_tokens=None, stopping_criteria=None,
                  do_sample=False, **kw):
+        if not fast_path_supports(kw):                       # options the CUDA-graph path does not implement: never drop them silently
+            return super().generate(input_ids=input_ids, attention_mask=attention_mask, max_length=max_length,
+                                    max_new_tokens=max_new_tokens, stopping_criteria=stopping_criteria, do_sample=do_sample, **kw)
         B = input_ids.size(0) if input_ids is not None else 0
         am = attention_mask if attention_mask is not None else (torch.ones_like(input_ids) if input_ids is not None else None)
         left = am is not None and bool((am.cummax(1).values == am).all())           # zeros only before the first one

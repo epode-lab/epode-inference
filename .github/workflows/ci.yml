@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "ruff>=0.6"
+      - run: ruff check .
+
+  test-cpu:
+    # The fused decode path needs a GPU and the weights. These tests run the model code itself on a tiny random model on CPU
+    # (forward, KV cache, sliding window, padding, generation, streaming) and the sampling, stop-string and checkpoint code.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install (CPU only)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "pytest>=8" "transformers>=4.56,<5" safetensors tokenizers
+      - name: Dependencies present (otherwise the model tests would be skipped, not failed)
+        run: python -c "import torch, transformers, safetensors, tokenizers"
+      - name: Tests
+        run: python -m pytest

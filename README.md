@@ -117,9 +117,56 @@ os.environ["EPODE_DEPLOY"] = "1"          # before importing the model code
 import epode_infer, os.path
 from epode_infer.load import load_odyssey
 cfg = os.path.join(os.path.dirname(epode_infer.__file__), "config_odyssey15b.json")   # shipped with the package
-model, tok = load_odyssey("odyssey15b.pt", cfg, "path/to/tokenizer.json")
+model, tok = load_odyssey("odyssey15b_safetensors/", cfg, "path/to/tokenizer.json")   # a safetensors folder, or a .pt checkpoint
 out = model.generate(**tok("The capital of Kenya is", return_tensors="pt").to("cuda"), max_new_tokens=32, do_sample=False)
 print(tok.decode(out[0]))
+```
+
+Text in, text out, with sampling controls and stop strings:
+
+```python
+from epode_infer.generation import generate_text, stream_text
+from epode_infer.sampling import SamplingConfig
+
+cfg = SamplingConfig(temperature=0.7, top_p=0.9, min_p=0.05, dry_multiplier=0.8)   # DRY: penalises continuing a repeat
+print(generate_text(model, tok, ["The capital of Kenya is"], max_new_tokens=64, sampling=cfg, stop=["\n\n"], seed=0)[0])
+for piece in stream_text(model, tok, "Write a haiku about rain.", max_new_tokens=64, sampling=cfg):
+    print(piece, end="", flush=True)
+```
+
+`SamplingConfig` covers temperature, top-k, top-p, min-p, repetition / frequency / presence penalties, no-repeat n-grams
+and DRY. Each processor in `epode_infer.sampling` is also a transformers logits processor, so it can be passed to
+`model.generate(logits_processor=...)` directly. Plain greedy decoding (and temperature-only sampling) runs on the
+CUDA-graph path, which samples from the full distribution (no top-k); any other option sends the call through
+transformers' `generate`, so no option is silently ignored.
+
+### OpenAI-compatible server
+
+```bash
+python -m epode_infer.server --ckpt odyssey15b_safetensors/ --tokenizer path/to/tokenizer.json --port 8000
+curl http://127.0.0.1:8000/v1/completions -H 'Content-Type: application/json' \
+  -d '{"prompt": "The capital of Kenya is", "max_tokens": 32, "temperature": 0}'
+```
+
+`/v1/completions` and `/v1/chat/completions` (with `stream: true` as server-sent events), `/v1/models`, `/health`.
+Besides the OpenAI sampling fields it accepts `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` and
+`dry_multiplier`. Requests run one at a time on the one model. It listens on 127.0.0.1 by default; put your own access
+control in front before exposing it.
+
+### Checkpoints
+
+`load_odyssey` reads safetensors, or a `.pt` file with a weights-only load: a pickle is never fully unpickled unless
+you pass `trust_pickle=True`. To turn a training checkpoint into a safetensors folder once, on a machine where you trust
+the file:
+
+```bash
+python -m epode_infer.checkpoint convert odyssey15b.pt odyssey15b_safetensors/ --trust-pickle
+```
+
+### Tests
+
+```bash
+pip install -e ".[dev]" && python -m pytest      # CPU only: a tiny random model, sampling, generation, checkpoints
 ```
 
 ## Reproducing the numbers

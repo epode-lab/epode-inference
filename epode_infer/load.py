@@ -1,4 +1,7 @@
-"""Load an Odyssey training / export checkpoint ({"model": state_dict, ...}) into the transformers model in modeling_epode.py.
+"""Load Odyssey weights into the transformers model in modeling_epode.py.
+
+``ckpt_path`` is a safetensors file or folder (preferred), or a ``.pt`` checkpoint ({"model": state_dict, ...}) read with a
+weights-only load; see epode_infer.checkpoint for converting a training checkpoint that holds other objects.
 
 Set the EPODE_* switches (for example EPODE_DEPLOY=1) in the environment before importing this module: they are read at import.
 The 8-bit / 4-bit copies are built on the GPU from the bf16 weights loaded here.
@@ -15,15 +18,19 @@ import torch
 from transformers import PreTrainedTokenizerFast
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from .checkpoint import inference_weights, load_state_dict
+except ImportError:                                          # loaded as a plain script, not as epode_infer.load
+    from checkpoint import inference_weights, load_state_dict  # noqa: E402
 from modeling_epode import EpodeConfig, EpodeForCausalLM  # noqa: E402
 
 
-def load_odyssey(ckpt_path, config_path, tokenizer_path, device=None):
+def load_odyssey(ckpt_path, config_path, tokenizer_path, device=None, trust_pickle=False):
+    """Returns ``(model, tokenizer)``. ``trust_pickle=True`` allows a full unpickling of a ``.pt`` file you produced yourself."""
     device = device or ("cpu" if os.environ.get("EPODE_LOAD_CPU") == "1" else "cuda")
-    cfg = json.load(open(config_path))
-    sd = torch.load(ckpt_path, map_location="cpu", mmap=True, weights_only=False)["model"]
-    sd = {k.replace("emb.base.", "emb."): v for k, v in sd.items()
-          if not k.endswith(".load") and k != "head.weight" and not k.startswith("mtp_")}
+    with open(config_path) as f:
+        cfg = json.load(f)
+    sd = inference_weights(load_state_dict(ckpt_path, trust_pickle=trust_pickle))
     old = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)
     try:

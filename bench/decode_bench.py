@@ -2,7 +2,8 @@
 """decode_bench.py CKPT CONFIG TOKENIZER TEXT_DIR OUT_JSON - prefill and decode speed of Odyssey with the EPODE_* switches in the environment.
 
 Prompts are real text (every *.jsonl file in TEXT_DIR, field "text"), DEC_T tokens long (default 512).
-Decode time per step = (t(generate 129 new tokens) - t(generate 1 new token)) / 128, so prefill is excluded; best of two.
+Decode time per step = (t(generate 129 new tokens) - t(generate 1 new token)) / 128, so prefill is excluded; best of DEC_REPEAT
+(default 2) repeats, all repeats kept in "samples_ms". The result file also records the environment (bench/record.py).
 Batch sizes: DEC_BS (default 1,8,32,64,128,256); peak GPU memory per batch size, out-of-memory recorded as oom.
 Prefill: forward over 8 x 1024 tokens with the last position's logits only (as a server prefill and vLLM's), tokens / s.
 """
@@ -15,7 +16,9 @@ import time
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "epode_infer"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from load import load_odyssey  # noqa: E402
+from record import capture_env, summarize  # noqa: E402
 
 ckpt, config, tokenizer, text_dir, out = sys.argv[1:6]
 model, tok = load_odyssey(ckpt, config, tokenizer)
@@ -41,7 +44,8 @@ def gen(x, n):
     return time.time() - t
 
 
-res = dict(env={k: v for k, v in os.environ.items() if k.startswith("EPODE_")}, prefill={}, decode={})
+res = dict(env={k: v for k, v in os.environ.items() if k.startswith("EPODE_")}, environment=capture_env(), prefill={}, decode={})
+REP = int(os.environ.get("DEC_REPEAT", "2"))
 with torch.no_grad():
     x = batch(8, 1024, 1000)
     for _ in range(2):
@@ -60,9 +64,11 @@ for b in [int(v) for v in os.environ.get("DEC_BS", "1,8,32,64,128,256").split(",
     torch.cuda.reset_peak_memory_stats()
     try:
         gen(x, 8)
-        ms = min((gen(x, 129) - gen(x, 1)) / 128 * 1000 for _ in range(2))
+        reps = [(gen(x, 129) - gen(x, 1)) / 128 * 1000 for _ in range(REP)]
+        ms = min(reps)
         res["decode"][f"bs{b}"] = dict(ms_per_step=round(ms, 2), gen_tok_s=round(b * 1000 / ms, 1),
-                                       peak_gib=round(torch.cuda.max_memory_allocated() / 2**30, 2))
+                                       peak_gib=round(torch.cuda.max_memory_allocated() / 2**30, 2),
+                                       samples_ms=summarize(reps)["samples"])
     except torch.OutOfMemoryError:                     # record and go on with the next batch size
         res["decode"][f"bs{b}"] = dict(oom=True)
     del x

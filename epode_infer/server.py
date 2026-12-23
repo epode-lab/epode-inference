@@ -10,6 +10,7 @@ the Inference API specification, epode-lab/epode ``specs/``):
     POST /v1/chat/completions     messages, max_completion_tokens (or max_tokens), temperature, top_p, stop, seed, stream,
                                   tools, tool_choice ("auto" or "none")
     GET  /health
+    GET  /metrics                 request, batch, latency and throughput counters (JSON)
 
 Extensions accepted in the request body: top_k, min_p, repetition_penalty, no_repeat_ngram_size, dry_multiplier and
 stop_token_ids (token ids that end the reply like the end token, for chat models whose end-of-turn token is not the
@@ -25,14 +26,18 @@ returned as plain text, unchanged. ``tool_choice`` values that would force a cal
 field the server knows but does not implement (n > 1, logprobs, a non-text response_format): nothing asked for is
 dropped silently.
 
-Requests are served one at a time (the model is not shared between threads); the server itself is threaded so that a
-slow client does not block the listener. Uses only the standard library on top of the model's dependencies.
+Concurrency. The model runs one generation at a time. Requests that are not streamed and carry no seed wait up to
+``batch_wait_ms`` for others with the same settings (max tokens, sampling, stops) and are generated together as one batch,
+up to ``max_batch`` prompts; streamed and seeded requests run on their own. The HTTP server is threaded, so a slow client
+does not block the others. ``GET /metrics`` reports requests, errors, batches, latency and time-to-first-token percentiles
+and generated tokens per second. Uses only the standard library on top of the model's dependencies.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import queue
 import re
 import threading
 import time
@@ -264,16 +269,88 @@ def assistant_message(text: str, finish: str, want_calls: bool) -> Tuple[Dict, s
     return {"role": "assistant", "content": content or None, "tool_calls": tc}, "tool_calls"
 
 
+def _pct(xs: List[float], q: float) -> Optional[float]:
+    if not xs:
+        return None
+    xs = sorted(xs)
+    return round(xs[min(len(xs) - 1, int(q * len(xs)))], 4)
+
+
+class Metrics:
+    """Counters behind GET /metrics. Latencies are kept for the last `window` requests."""
+
+    def __init__(self, window: int = 2048):
+        self.lock, self.t0, self.window = threading.Lock(), time.time(), window
+        self.requests = {"completions": 0, "chat": 0}
+        self.errors = {"400": 0, "404": 0, "500": 0}
+        self.streams = self.batches = self.batched_prompts = self.prompt_tokens = self.completion_tokens = 0
+        self.latency: List[float] = []
+        self.ttft: List[float] = []
+        self.gen_seconds = 0.0
+
+    def request(self, kind: str, seconds: float, prompt_tokens: int, completion_tokens: int, ttft: Optional[float] = None, stream=False):
+        with self.lock:
+            self.requests[kind] += 1
+            self.streams += bool(stream)
+            self.prompt_tokens += prompt_tokens
+            self.completion_tokens += completion_tokens
+            self.latency = (self.latency + [seconds])[-self.window:]
+            if ttft is not None:
+                self.ttft = (self.ttft + [ttft])[-self.window:]
+
+    def error(self, code: int):
+        with self.lock:
+            self.errors[str(code)] = self.errors.get(str(code), 0) + 1
+
+    def batch(self, prompts: int, seconds: float):
+        with self.lock:
+            self.batches += 1
+            self.batched_prompts += prompts
+            self.gen_seconds += seconds
+
+    def snapshot(self, queued: int = 0) -> Dict:
+        with self.lock:
+            lat, ttft = list(self.latency), list(self.ttft)
+            return {"uptime_s": round(time.time() - self.t0, 1), "requests": dict(self.requests), "streams": self.streams, "errors": dict(self.errors),
+                    "queued": queued, "batches": self.batches, "mean_batch": round(self.batched_prompts / self.batches, 2) if self.batches else None,
+                    "prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
+                    "generated_tokens_per_s": round(self.completion_tokens / self.gen_seconds, 2) if self.gen_seconds else None,
+                    "latency_s": {"p50": _pct(lat, 0.5), "p90": _pct(lat, 0.9), "p99": _pct(lat, 0.99), "n": len(lat)},
+                    "time_to_first_token_s": {"p50": _pct(ttft, 0.5), "p90": _pct(ttft, 0.9), "n": len(ttft)}}
+
+
+class _Job:
+    __slots__ = ("prompts", "key", "args", "done", "result", "error")
+
+    def __init__(self, prompts, key, args):
+        self.prompts, self.key, self.args, self.done, self.result, self.error = prompts, key, args, threading.Event(), None, None
+
+
 class EpodeServer:
     def __init__(self, model, tokenizer, model_name: str = "epode", chat_template: Optional[Dict] = None, max_tokens_cap: int = 4096,
-                 stop_token_ids: Tuple[int, ...] = ()):
+                 stop_token_ids: Tuple[int, ...] = (), max_batch: int = 32, batch_wait_ms: float = 5.0):
         """chat_template: a layout dict (see DEFAULT_CHAT); a tokenizer with its own Jinja chat_template takes precedence.
-        stop_token_ids: applied to every request that does not send its own."""
+        stop_token_ids: applied to every request that does not send its own. max_batch, batch_wait_ms: batching of concurrent
+        requests (max_batch=1 serves them one at a time)."""
         self.model, self.tokenizer, self.name = model, tokenizer, model_name
         self.template = chat_template or DEFAULT_CHAT
         self.cap = max_tokens_cap
         self.stop_ids = tuple(stop_token_ids)
         self.lock = threading.Lock()
+        self.max_batch, self.wait = max(1, int(max_batch)), max(0.0, batch_wait_ms) / 1000.0
+        self.metrics = Metrics()
+        # a fast tokenizer must not be used by two threads at once ("Already borrowed"): the model's copy is used only under
+        # self.lock (generation), and token counting in the request threads has its own copy and lock
+        try:
+            import copy
+
+            self._count_tok = copy.deepcopy(tokenizer)
+        except Exception:
+            self._count_tok = tokenizer
+        self._count_lock = threading.Lock() if self._count_tok is not tokenizer else self.lock
+        self.jobs: "queue.Queue[_Job]" = queue.Queue()
+        self._worker: Optional[threading.Thread] = None
+        self._worker_lock = threading.Lock()
 
     def _max_tokens(self, body: Dict, *keys: str) -> int:
         for k in keys:
@@ -288,7 +365,10 @@ class EpodeServer:
         return 256
 
     def _count(self, text: str) -> int:
-        return len(self.tokenizer(text, add_special_tokens=False)["input_ids"]) if text else 0
+        if not text:
+            return 0
+        with self._count_lock:
+            return len(self._count_tok(text, add_special_tokens=False)["input_ids"])
 
     def complete(self, body: Dict):
         prompts = body.get("prompt")
@@ -307,15 +387,71 @@ class EpodeServer:
         return (prompt, self._max_tokens(body, "max_completion_tokens", "max_tokens"), sampling_from_request(body), (stops + extra_stop),
                 bool(tools))
 
-    def run(self, prompts: List[str], max_tokens: int, cfg: SamplingConfig, stops: List[str], seed, stop_ids: Tuple[int, ...] = ()):
-        """Returns [(text, finish_reason)]: "stop" when a stop string or an end token ended the text, else "length"."""
+    def _generate(self, prompts, max_tokens, cfg, stops, seed, stop_ids):
+        t0 = time.time()
         with self.lock:
             texts = generate_text(self.model, self.tokenizer, prompts, max_new_tokens=max_tokens, sampling=cfg, stop=stops, seed=seed,
                                   stop_token_ids=stop_ids)
-        out = []
-        for t in texts:
-            out.append((t, "length" if self._count(t) >= max_tokens else "stop"))
-        return out
+        self.metrics.batch(len(prompts), time.time() - t0)
+        return [(t, "length" if self._count(t) >= max_tokens else "stop") for t in texts]
+
+    def run(self, prompts: List[str], max_tokens: int, cfg: SamplingConfig, stops: List[str], seed, stop_ids: Tuple[int, ...] = ()):
+        """Returns [(text, finish_reason)]: "stop" when a stop string or an end token ended the text, else "length".
+        Unseeded requests go through the batcher; seeded ones (whose result must not depend on other requests) run alone."""
+        args = (max_tokens, cfg, list(stops), None, tuple(stop_ids))
+        if seed is not None or self.max_batch == 1:
+            return self._generate(prompts, max_tokens, cfg, stops, seed, stop_ids)
+        job = _Job(list(prompts), (max_tokens, repr(cfg), tuple(stops), tuple(stop_ids)), args)
+        self._start_worker()
+        self.jobs.put(job)
+        job.done.wait()
+        if job.error is not None:
+            raise job.error
+        return job.result
+
+    def _start_worker(self):
+        with self._worker_lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._batch_loop, name="epode-batcher", daemon=True)
+                self._worker.start()
+
+    def _batch_loop(self):
+        held: List[_Job] = []                                # jobs taken from the queue that did not fit the last batch
+        while True:
+            first = held.pop(0) if held else self.jobs.get()
+            group, n = [first], len(first.prompts)
+            deadline = time.time() + self.wait
+            while n < self.max_batch:
+                rest = [j for j in held if j.key == first.key]
+                if rest:
+                    j = rest[0]
+                    held.remove(j)
+                else:
+                    left = deadline - time.time()
+                    if left <= 0:
+                        break
+                    try:
+                        j = self.jobs.get(timeout=left)
+                    except queue.Empty:
+                        break
+                    if j.key != first.key:
+                        held.append(j)
+                        continue
+                if n + len(j.prompts) > self.max_batch:
+                    held.insert(0, j)
+                    break
+                group.append(j)
+                n += len(j.prompts)
+            try:
+                out = self._generate([p for j in group for p in j.prompts], *first.args)
+                k = 0
+                for j in group:
+                    j.result, k = out[k:k + len(j.prompts)], k + len(j.prompts)
+            except BaseException as e:                       # every waiting request gets the error, the worker keeps going
+                for j in group:
+                    j.error = e
+            for j in group:
+                j.done.set()
 
     def stream(self, prompt: str, max_tokens: int, cfg: SamplingConfig, stops: List[str], seed, stop_ids: Tuple[int, ...] = ()):
         with self.lock:
@@ -339,16 +475,20 @@ def _handler(srv: EpodeServer):
             self.wfile.write(data)
 
         def _error(self, code: int, msg: str):
+            srv.metrics.error(code)
             self._json(code, {"error": {"message": msg, "type": "invalid_request_error" if code == 400 else "server_error"}})
 
         def do_GET(self):
             if self.path == "/health":
                 return self._json(200, {"status": "ok"})
+            if self.path == "/metrics":
+                return self._json(200, srv.metrics.snapshot(srv.jobs.qsize()))
             if self.path == "/v1/models":
                 return self._json(200, {"object": "list", "data": [{"id": srv.name, "object": "model", "owned_by": "epode"}]})
             self._error(404, "not found")
 
         def do_POST(self):
+            t_start = time.time()
             try:
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n) or b"{}")
@@ -368,7 +508,7 @@ def _handler(srv: EpodeServer):
                 if body.get("stream"):
                     if len(prompts) != 1:
                         raise BadRequest("streaming takes one prompt")
-                    return self._stream(prompts[0], mt, cfg, stops, seed, chat, stop_ids, want_calls)
+                    return self._stream(prompts[0], mt, cfg, stops, seed, chat, stop_ids, want_calls, t_start)
                 results = srv.run(prompts, mt, cfg, stops, seed, stop_ids)
             except BadRequest as e:
                 return self._error(400, str(e))
@@ -380,6 +520,7 @@ def _handler(srv: EpodeServer):
             p_tok = sum(srv._count(p) for p in prompts)
             c_tok = sum(srv._count(t) for t, _ in results)
             usage = {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": p_tok + c_tok}
+            srv.metrics.request("chat" if chat else "completions", time.time() - t_start, p_tok, c_tok)
             if chat:
                 choices = []
                 for i, (t, r) in enumerate(results):
@@ -390,7 +531,9 @@ def _handler(srv: EpodeServer):
             choices = [{"index": i, "text": t, "finish_reason": r, "logprobs": None} for i, (t, r) in enumerate(results)]
             self._json(200, {"id": rid, "object": "text_completion", "created": now, "model": srv.name, "choices": choices, "usage": usage})
 
-        def _stream(self, prompt, mt, cfg, stops, seed, chat, stop_ids=(), want_calls=False):
+        def _stream(self, prompt, mt, cfg, stops, seed, chat, stop_ids=(), want_calls=False, t_start=None):
+            t_start = t_start or time.time()
+            first = [None]
             rid, now = f"{'chatcmpl' if chat else 'cmpl'}-{uuid.uuid4().hex[:24]}", int(time.time())
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -422,6 +565,7 @@ def _handler(srv: EpodeServer):
                     # start of a call is only known at the end, and a call is sent as one complete tool_calls delta
                     (text, finish), = srv.run([prompt], mt, cfg, stops, seed, stop_ids)
                     msg, finish = assistant_message(text, finish, True)
+                    first[0] = time.time() - t_start
                     if msg.get("content"):
                         send(chunk(msg["content"]))
                     if msg.get("tool_calls"):
@@ -429,17 +573,23 @@ def _handler(srv: EpodeServer):
                     send(chunk(None, finish))
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
-                    self.close_connection = True
-                    return
-                for piece in srv.stream(prompt, mt, cfg, stops, seed, stop_ids):
-                    produced.append(piece)
-                    send(chunk(piece))
-                finish = "length" if srv._count("".join(produced)) >= mt else "stop"
-                send(chunk(None, finish))
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
+                    produced.append(text)
+                else:
+                    t_gen = time.time()
+                    for piece in srv.stream(prompt, mt, cfg, stops, seed, stop_ids):
+                        if first[0] is None:
+                            first[0] = time.time() - t_start
+                        produced.append(piece)
+                        send(chunk(piece))
+                    srv.metrics.batch(1, time.time() - t_gen)
+                    finish = "length" if srv._count("".join(produced)) >= mt else "stop"
+                    send(chunk(None, finish))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            srv.metrics.request("chat" if chat else "completions", time.time() - t_start, srv._count(prompt), srv._count("".join(produced)),
+                                ttft=first[0], stream=True)
             self.close_connection = True
 
     return Handler
@@ -466,6 +616,8 @@ def main(argv=None) -> int:
                          "assistant turns, stop token ids 9 0 4)")
     ap.add_argument("--chat-template", help="a Jinja chat template file (for example compat/chat_template.jinja of epode-eval); replaces --chat-format")
     ap.add_argument("--stop-token-ids", default=None, help="comma-separated token ids that end a reply, for requests that send none")
+    ap.add_argument("--max-batch", type=int, default=32, help="prompts generated together from concurrent requests (1 = one at a time)")
+    ap.add_argument("--batch-wait-ms", type=float, default=5.0, help="how long a request waits for others to batch with")
     a = ap.parse_args(argv)
     import os
 
@@ -478,7 +630,8 @@ def main(argv=None) -> int:
             tok.chat_template = f.read()
     stop_ids = tuple(int(x) for x in a.stop_token_ids.split(",")) if a.stop_token_ids else (EPODE_STOP_IDS if a.chat_format == "epode" else ())
     httpd = serve(model, tok, a.host, a.port, model_name=a.name, max_tokens_cap=a.max_tokens,
-                  chat_template=EPODE_CHAT if a.chat_format == "epode" else None, stop_token_ids=stop_ids)
+                  chat_template=EPODE_CHAT if a.chat_format == "epode" else None, stop_token_ids=stop_ids, max_batch=a.max_batch,
+                  batch_wait_ms=a.batch_wait_ms)
     print(f"serving {a.name} on http://{a.host}:{a.port}/v1", flush=True)
     try:
         httpd.serve_forever()

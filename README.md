@@ -173,8 +173,11 @@ curl http://127.0.0.1:8000/v1/completions -H 'Content-Type: application/json' \
 
 `/v1/completions` and `/v1/chat/completions` (with `stream: true` as server-sent events), `/v1/models`, `/health`.
 Besides the OpenAI sampling fields it accepts `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size`,
-`dry_multiplier` and `stop_token_ids`. Requests run one at a time on the one model. It listens on 127.0.0.1 by default; put
-your own access control in front before exposing it.
+`dry_multiplier` and `stop_token_ids`. Concurrent requests that are not streamed and carry no seed are batched (requests
+with the same settings that arrive within `--batch-wait-ms` are generated together, up to `--max-batch` prompts); streamed
+and seeded requests run on their own. `GET /metrics` reports requests, errors, batches, latency and time-to-first-token
+percentiles and generated tokens per second. It listens on 127.0.0.1 by default; put your own access control in front
+before exposing it.
 
 **Tool calling.** `/v1/chat/completions` takes `tools`, assistant messages with `tool_calls` and `tool` messages, in the
 Hermes convention the Epode chat models are trained on: signatures inside `<tools></tools>` in the system block, calls as

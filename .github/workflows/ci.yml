@@ -28,3 +28,8 @@ jobs:
         python -m pip install "pytest>=8" "transformers>=4.56,<5" safetensors tokenizers
       check-imports: torch, transformers, safetensors, tokenizers
       version-command: python -c "import epode_infer; print(epode_infer.__version__)"
+
+  # One tool call across the inference server, the agent harness and the evaluation backend, and the written files against the
+  # specifications; this repository at this commit, the others at main.
+  integration:
+    uses: epode-lab/.github/.github/workflows/integration.yml@main

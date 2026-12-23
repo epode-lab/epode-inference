@@ -159,3 +159,23 @@ Tried and dropped: a 3xTF32 tensor-core router GEMM (52 µs per call vs 5–11 �
 
 Determinism: above batch 1 the Marlin MoE kernel reduces with atomics. At batch 64, two runs of the same code agree on about 60 % of
 64 greedy tokens (the first token always agrees); the same holds between this version and the previous one.
+
+## 9. Several GPUs
+
+vLLM 0.35 with the fp32-residual port of the post-training repository (`odyssey/posttrain/serving/vllm_plugin`), Odyssey chat model,
+2 × A100 80 GB with NVLink, 512 maths prompts × 8 sampled answers (temperature 1, up to 512 new tokens), prompts sent as
+token ids, all requests in flight at once (`serving/bench_serve.py`). Greedy agreement: the first 64 prompts, greedy, compared with the
+one-GPU replicas (`serving/greedy_check.py`).
+
+| Layout | vLLM flags | Generated tokens / s | Answers / s | Greedy identical |
+|---|---|--:|--:|--:|
+| One-GPU replicas, 256 sequences each | two servers, `--max-num-seqs 256` | 14,674 | 62 | — |
+| One-GPU replicas, 1,024 sequences each | two servers, `--max-num-seqs 1024` | 20,499 | 88 | reference |
+| Tensor parallel | `--tensor-parallel-size 2` | 11,404 | 49 | 45 / 64 |
+| Data-parallel attention, expert-parallel MoE | `--data-parallel-size 2 --enable-expert-parallel --hf-overrides '{"num_experts": 80}'` | 20,776 | 89 | 42 / 64 |
+
+Two loader details make the parallel layouts work. First, routed experts are copied whole only when the parameter has the full shape.
+Otherwise each expert's gate/up and down matrices go through the parameter's own `weight_loader`, with the global expert id, so vLLM
+keeps the slice that belongs to the rank. Second, the expert count must be visible in the config under the name vLLM's expert-parallel
+code reads (`num_experts`). Without it, the engine stops with "Number of experts must be > 0".
+

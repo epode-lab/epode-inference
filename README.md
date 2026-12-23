@@ -51,6 +51,29 @@ The same Odyssey checkpoint in vLLM (a port of the model, [`engines/vllm/`](engi
   Here prefill keeps BF16 activations (dequantized INT8 weights, cuBLAS) and 4-bit Marlin experts; the experts are a third of the
   prefill time.
 
+### Several GPUs (vLLM, 2 × A100 80 GB with NVLink)
+
+Throughput when many sampled answers are needed (the RL and data-generation workload): the Odyssey chat model, 512 maths prompts × 8
+answers, temperature 1, up to 512 new tokens. These runs use the vLLM port of the post-training repository
+([`serving/`](https://github.com/epode-lab/epode-posttraining/tree/main/odyssey/posttrain/serving)), which keeps the fp32 residual stream of the evaluation model and loads routed experts through vLLM's
+expert weight loader, so the model also runs tensor parallel and expert parallel.
+
+| Layout | Generated tokens / s | Answers / s | Greedy answers identical to one-GPU replicas |
+|---|--:|--:|--:|
+| Two one-GPU replicas, 256 sequences each | 14,674 | 62 | — |
+| Two one-GPU replicas, 1,024 sequences each | 20,499 | 88 | reference |
+| Tensor parallel 2 | 11,404 | 49 | 45 / 64 |
+| Data-parallel attention + expert-parallel MoE (40 experts per GPU) | **20,776** | **89** | 42 / 64 |
+
+- With 1.87B active parameters the model fits one GPU, so independent replicas are already near the best. Expert parallel matches them
+  while each GPU holds half of the experts, which leaves more memory for the KV cache. It is the layout for GPUs that cannot hold the
+  whole model.
+- Tensor parallel is about half as fast. In this port only the routed experts are split (along the intermediate dimension); attention,
+  the dense layers and the shared expert are replicated on both GPUs.
+- Answers that differ from the replicas' diverge late, from bf16 summation order.
+- On one B300, the same port runs beside the trainer as the RL sampler at about 53,000 generated tokens / s. After every optimizer
+  step it loads the 2.85 GB of trained weights in about 2 s.
+
 ### Memory and loading
 
 - Weights take 8.1 GiB on the A40, against 8.2 GiB for Qwen2.5-7B in FP8. Peak memory on the RTX 4090 is 15.8 GiB at batch 256 and

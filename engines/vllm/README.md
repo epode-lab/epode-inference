@@ -11,6 +11,11 @@ EPODE_VLLM=$PWD/epode_vllm.py VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 python ../../bench
 
 `register()` must run in every process that builds the engine (in-process engine: `VLLM_ENABLE_V1_MULTIPROCESSING=0`).
 
+A second port, used for sampling and RL, is in the post-training repository
+([`odyssey/posttrain/serving/vllm_plugin`](https://github.com/epode-lab/epode-posttraining/tree/main/odyssey/posttrain/serving/vllm_plugin)). It keeps the residual stream and norms in fp32 exactly as the
+evaluation model does, registers itself as a vLLM plugin, can reload trained weights in a running server, and runs tensor parallel and
+expert parallel. Measurements on two GPUs: [`BENCHMARKS.md`](../../BENCHMARKS.md), section 9.
+
 What differs from AfMoE: no post-attention / post-MLP norms; RoPE on every layer with separate bases for sliding-window and global
 layers; a value residual (v = (1 − λ) v + λ v₀ for layers after the first); a final logit softcap of 30.
 

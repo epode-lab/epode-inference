@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (not yet released)
+## 0.2.0 (2026-12-24)
 
 - **Tool calling in the server.** `/v1/chat/completions` takes `tools`, `tool_choice` (`auto`, `none`), assistant messages with
   `tool_calls` and `tool` messages, and returns `<tool_call>` blocks of the reply as OpenAI `tool_calls` with

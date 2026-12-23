@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "epode-infer"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Single-GPU inference for Epode language models (Odyssey 15B): fused Triton decode, 4-bit experts, INT8 weights and KV cache"
 readme = "README.md"
 license = "Apache-2.0"
@@ -24,6 +24,9 @@ packages = ["epode_infer"]
 
 [tool.setuptools.package-data]
 epode_infer = ["*.json"]
+
+[tool.setuptools.dynamic]
+version = {attr = "epode_infer.__version__"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

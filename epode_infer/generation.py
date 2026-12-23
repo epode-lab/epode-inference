@@ -22,9 +22,15 @@ import torch
 from .sampling import SamplingConfig, StopStrings
 
 
-def _generate_kwargs(sampling: SamplingConfig, max_new_tokens: int, tokenizer) -> dict:
-    kw = dict(max_new_tokens=max_new_tokens, do_sample=not sampling.greedy, pad_token_id=tokenizer.pad_token_id,
-              eos_token_id=tokenizer.eos_token_id)
+def _end_ids(tokenizer, stop_token_ids: Sequence[int]) -> List[int]:
+    """The ids that end a text: the tokenizer's end token and the caller's stop tokens."""
+    return sorted({int(t) for t in stop_token_ids} | ({tokenizer.eos_token_id} - {None}))
+
+
+def _generate_kwargs(sampling: SamplingConfig, max_new_tokens: int, tokenizer, stop_token_ids: Sequence[int] = ()) -> dict:
+    # one end id is passed as an int, as before; several as a list (the fast path and transformers' generate both take either)
+    ends = _end_ids(tokenizer, stop_token_ids) if stop_token_ids else tokenizer.eos_token_id
+    kw = dict(max_new_tokens=max_new_tokens, do_sample=not sampling.greedy, pad_token_id=tokenizer.pad_token_id, eos_token_id=ends)
     procs = sampling.processors()
     if not sampling.greedy and len(procs) <= 1 and all(type(p).__name__ == "Temperature" for p in procs):
         # temperature only: pass it as such, so that the call can stay on the CUDA-graph path, which samples from the
@@ -52,8 +58,12 @@ def generate_text(
     sampling: Optional[SamplingConfig] = None,
     stop: Sequence[str] = (),
     seed: Optional[int] = None,
+    stop_token_ids: Sequence[int] = (),
 ) -> List[str]:
-    """Complete each prompt; returns the generated text only (prompt removed, cut before the first stop string)."""
+    """Complete each prompt; returns the generated text only (prompt removed, cut before the first stop string).
+
+    ``stop_token_ids`` end a text like the end token does: generation of a row stops at the first of them and the token itself is
+    not part of the text (chat models whose end-of-turn token is not the tokenizer's end token need this)."""
     single = isinstance(prompts, str)
     texts = [prompts] if single else list(prompts)
     sampling = sampling or SamplingConfig()
@@ -67,12 +77,14 @@ def generate_text(
         tokenizer.padding_side = old_side
     dev = next(model.parameters()).device
     out = model.generate(input_ids=enc["input_ids"].to(dev), attention_mask=enc["attention_mask"].to(dev),
-                         **_generate_kwargs(sampling, max_new_tokens, tokenizer))
+                         **_generate_kwargs(sampling, max_new_tokens, tokenizer, stop_token_ids))
     new = out[:, enc["input_ids"].size(1):]
+    ends = set(_end_ids(tokenizer, stop_token_ids))
     results = []
     for row in new.tolist():
-        if tokenizer.eos_token_id in row:
-            row = row[:row.index(tokenizer.eos_token_id)]
+        cut = next((i for i, t in enumerate(row) if t in ends), None)
+        if cut is not None:
+            row = row[:cut]
         s = StopStrings(stop)
         text, _ = s.feed(tokenizer.decode(row, skip_special_tokens=True))
         results.append(text if s.finished else text + s.flush())
@@ -89,8 +101,9 @@ def stream_text(
     stop: Sequence[str] = (),
     seed: Optional[int] = None,
     timeout: Optional[float] = None,
+    stop_token_ids: Sequence[int] = (),
 ) -> Iterator[str]:
-    """Yield the completion of one prompt piece by piece as it is decoded, cut before the first stop string.
+    """Yield the completion of one prompt piece by piece as it is decoded, cut before the first stop string or stop token.
 
     Generation runs in a background thread and stops early when a stop string appears. Streaming always uses
     transformers' generate (the CUDA-graph path returns all tokens at once).
@@ -102,14 +115,25 @@ def stream_text(
         torch.manual_seed(seed)
     dev = next(model.parameters()).device
     enc = tokenizer(prompt, return_tensors="pt")
-    streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=timeout)
+    drop = set(_end_ids(tokenizer, stop_token_ids)) if stop_token_ids else set()
+
+    class _Streamer(TextIteratorStreamer):
+        def put(self, value):                                # a stop token ends the text and is not shown
+            if drop and not (self.skip_prompt and self.next_tokens_are_prompt):
+                keep = [t for t in value.flatten().tolist() if t not in drop]
+                if not keep:
+                    return
+                value = torch.tensor(keep)
+            super().put(value)
+
+    streamer = _Streamer(tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=timeout)
     halt = threading.Event()
 
     class _Halt(StoppingCriteria):
         def __call__(self, input_ids, scores, **kwargs):
             return torch.full((input_ids.size(0),), halt.is_set(), dtype=torch.bool, device=input_ids.device)
 
-    kw = _generate_kwargs(sampling, max_new_tokens, tokenizer)
+    kw = _generate_kwargs(sampling, max_new_tokens, tokenizer, stop_token_ids)
     kw.update(input_ids=enc["input_ids"].to(dev), attention_mask=enc["attention_mask"].to(dev), streamer=streamer,
               stopping_criteria=StoppingCriteriaList([_Halt()]))
     errors: List[BaseException] = []

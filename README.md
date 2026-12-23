@@ -172,9 +172,32 @@ curl http://127.0.0.1:8000/v1/completions -H 'Content-Type: application/json' \
 ```
 
 `/v1/completions` and `/v1/chat/completions` (with `stream: true` as server-sent events), `/v1/models`, `/health`.
-Besides the OpenAI sampling fields it accepts `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` and
-`dry_multiplier`. Requests run one at a time on the one model. It listens on 127.0.0.1 by default; put your own access
-control in front before exposing it.
+Besides the OpenAI sampling fields it accepts `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size`,
+`dry_multiplier` and `stop_token_ids`. Requests run one at a time on the one model. It listens on 127.0.0.1 by default; put
+your own access control in front before exposing it.
+
+**Tool calling.** `/v1/chat/completions` takes `tools`, assistant messages with `tool_calls` and `tool` messages, in the
+Hermes convention the Epode chat models are trained on: signatures inside `<tools></tools>` in the system block, calls as
+`<tool_call>` blocks, results as `<tool_response>` blocks. `<tool_call>` blocks in the reply come back as OpenAI
+`tool_calls` with `finish_reason: "tool_calls"`, so [epode-agent](https://github.com/epode-lab/epode-agent) and the
+function-calling tasks of [epode-eval](https://github.com/epode-lab/epode-eval) run against this server.
+
+```bash
+python -m epode_infer.server --ckpt odyssey_chat_safetensors/ --tokenizer tokenizer.json --chat-format epode   # chat models
+```
+
+`--chat-format epode` renders the layout of the chat models (the same text as their Jinja chat template) and ends replies
+at their end-of-turn tokens; `--chat-template FILE.jinja` uses a template file instead.
+
+What the server does not do: it does not constrain decoding, so whether the model calls a tool and whether the call is
+valid JSON is up to the model (a reply with an unreadable call is returned as text, unchanged); with tools in the request
+a streamed reply is sent after it is complete; and `tool_choice` values that force a call, `n` > 1, `logprobs` and JSON
+`response_format` are refused with status 400 instead of being ignored. The exact subset of the API is in the
+[Inference API specification](https://github.com/epode-lab/epode/blob/main/specs/inference-api.md).
+
+The protocol is tested on CPU with a tiny model fitted to make one call (`tests/test_server_tools.py`), and across
+repositories with the agent harness and the evaluation backend (`tests/integration/`). It has not yet been measured on
+Odyssey weights through this server: the chat model's own function-calling scores so far come from vLLM.
 
 ### Checkpoints
 
@@ -189,7 +212,9 @@ python -m epode_infer.checkpoint convert odyssey15b.pt odyssey15b_safetensors/ -
 ### Tests
 
 ```bash
-pip install -e ".[dev]" && python -m pytest      # CPU only: a tiny random model, sampling, generation, checkpoints
+pip install -e ".[dev]" && python -m pytest      # CPU only: a tiny random model, sampling, generation, checkpoints, the server
+# one tool call across repositories: this server, the epode-agent harness and the epode-eval backend
+pip install -e ../epode-agent -e ../epode-eval && python -m pytest tests/integration
 ```
 
 ## Reproducing the numbers

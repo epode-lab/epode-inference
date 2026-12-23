@@ -11,18 +11,24 @@ purpose; convert such a file once, on a machine where you trust it, with
 
     python -m epode_infer.checkpoint convert training.pt out_dir --trust-pickle
 
-and distribute or load ``out_dir`` from then on.
+and distribute or load ``out_dir`` from then on. The converter also writes ``epode_checkpoint.json``, the manifest of the
+Checkpoint specification (epode-lab/epode ``specs/checkpoint.md``): the weight files with their sizes and SHA-256 hashes,
+tensor and parameter counts and, when given, the model configuration and the training step.
+``python -m epode_infer.checkpoint verify DIR`` checks a folder against its manifest.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
-from typing import Dict, Optional
+import time
+from typing import Dict, List, Optional
 
 import torch
 
+MANIFEST, SCHEMA = "epode_checkpoint.json", "epode.checkpoint/1"
 _DROP_SUFFIXES = (".load",)
 _DROP_PREFIXES = ("mtp_",)
 
@@ -120,6 +126,62 @@ def save_safetensors(sd: Dict[str, torch.Tensor], out_dir: str, *, max_shard_byt
     return names
 
 
+def _sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 22), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def write_manifest(out_dir: str, files: List[str], sd: Dict[str, torch.Tensor], *, config: Optional[dict] = None,
+                   step: Optional[int] = None) -> dict:
+    """Write ``epode_checkpoint.json`` for the weight files just saved in ``out_dir`` and return it."""
+    from . import __version__
+
+    dtypes: Dict[str, int] = {}
+    for v in sd.values():
+        name = str(v.dtype).replace("torch.", "")
+        dtypes[name] = dtypes.get(name, 0) + 1
+    man = {"schema": SCHEMA, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "format": "safetensors",
+           "weights": [{"file": f, "bytes": os.path.getsize(os.path.join(out_dir, f)), "sha256": _sha256(os.path.join(out_dir, f))}
+                       for f in files],
+           "tensors": len(sd), "parameters": int(sum(v.numel() for v in sd.values())), "dtypes": dtypes, "config": config,
+           "source": {"step": int(step)} if step is not None else None, "writer": {"name": "epode-infer", "version": __version__}}
+    with open(os.path.join(out_dir, MANIFEST), "w") as f:
+        json.dump(man, f, indent=1)
+    return man
+
+
+def verify(path: str) -> List[str]:
+    """Problems of a checkpoint folder against its manifest (an empty list when it is intact): a missing manifest, an unknown
+    schema, missing or extra weight files, wrong sizes or hashes, and tensor or parameter counts that differ."""
+    mpath = os.path.join(path, MANIFEST)
+    if not os.path.exists(mpath):
+        return [f"no {MANIFEST} (a folder without a manifest can be loaded, but cannot be verified)"]
+    with open(mpath) as f:
+        man = json.load(f)
+    if not str(man.get("schema", "")).startswith(SCHEMA):                      # epode.checkpoint/1 and its minor versions (1.x)
+        return [f"unknown schema {man.get('schema')!r} (this reader knows {SCHEMA})"]
+    bad = []
+    listed = {w["file"] for w in man.get("weights", [])}
+    for w in man.get("weights", []):
+        fp = os.path.join(path, w["file"])
+        if not os.path.exists(fp):
+            bad.append(f"missing weight file {w['file']}")
+        elif os.path.getsize(fp) != w["bytes"]:
+            bad.append(f"{w['file']}: {os.path.getsize(fp)} bytes, the manifest says {w['bytes']}")
+        elif _sha256(fp) != w["sha256"]:
+            bad.append(f"{w['file']}: SHA-256 differs from the manifest")
+    extra = sorted(f for f in os.listdir(path) if f.endswith(".safetensors") and f not in listed)
+    bad += [f"weight file {f} is not in the manifest" for f in extra]
+    if not bad:
+        sd = load_state_dict(path)
+        if len(sd) != man.get("tensors") or int(sum(v.numel() for v in sd.values())) != man.get("parameters"):
+            bad.append("tensor or parameter count differs from the manifest")
+    return bad
+
+
 def _shares_storage(t: torch.Tensor, sd: Dict[str, torch.Tensor], name: str) -> bool:
     ptr = t.untyped_storage().data_ptr()
     return any(k != name and v.untyped_storage().data_ptr() == ptr for k, v in sd.items())
@@ -134,11 +196,27 @@ def main(argv=None) -> int:
     c.add_argument("--key", default="model")
     c.add_argument("--trust-pickle", action="store_true", help="allow full unpickling; only for files you produced yourself")
     c.add_argument("--max-shard-gb", type=float, default=5.0)
+    c.add_argument("--config", help="model configuration JSON to record in the manifest")
+    c.add_argument("--step", type=int, help="training step of the checkpoint, recorded in the manifest")
+    v = sub.add_parser("verify", help="check a checkpoint folder against its epode_checkpoint.json")
+    v.add_argument("dir")
     a = ap.parse_args(argv)
+    if a.cmd == "verify":
+        problems = verify(a.dir)
+        for p in problems:
+            print("FAIL " + p)
+        if not problems:
+            print(f"ok: {a.dir} matches its manifest")
+        return 1 if problems else 0
     sd = inference_weights(load_state_dict(a.src, key=a.key, trust_pickle=a.trust_pickle))
     files = save_safetensors(sd, a.out_dir, max_shard_bytes=int(a.max_shard_gb * 2 ** 30))
+    config = None
+    if a.config:
+        with open(a.config) as f:
+            config = json.load(f)
+    write_manifest(a.out_dir, files, sd, config=config, step=a.step)
     n = sum(v.numel() for v in sd.values())
-    print(f"wrote {len(sd)} tensors ({n / 1e9:.2f}B parameters) to {a.out_dir}: {', '.join(files)}")
+    print(f"wrote {len(sd)} tensors ({n / 1e9:.2f}B parameters) to {a.out_dir}: {', '.join(files)} and {MANIFEST}")
     return 0
 
 

@@ -83,3 +83,50 @@ def test_convert_cli(tmp_path, capsys):
 def test_missing_folder_content(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_state_dict(str(tmp_path))
+
+
+def test_manifest_is_written_and_verified(tmp_path):
+    import json
+
+    from epode_infer.checkpoint import MANIFEST, SCHEMA, verify
+
+    src, out, cfg = tmp_path / "train.pt", tmp_path / "out", tmp_path / "config.json"
+    torch.save({"model": _sd(), "step": 7}, src)
+    cfg.write_text(json.dumps({"vocab": 10, "d": 4}))
+    assert main(["convert", str(src), str(out), "--config", str(cfg), "--step", "7"]) == 0
+    man = json.loads((out / MANIFEST).read_text())
+    assert man["schema"] == SCHEMA and man["format"] == "safetensors" and man["config"] == {"vocab": 10, "d": 4} and man["source"] == {"step": 7}
+    assert [w["file"] for w in man["weights"]] == ["model.safetensors"] and len(man["weights"][0]["sha256"]) == 64
+    assert man["tensors"] == 3 and man["parameters"] == 10 * 4 + 16 + 4 and man["dtypes"] == {"float32": 2, "bfloat16": 1}
+    assert verify(str(out)) == [] and main(["verify", str(out)]) == 0
+    # a changed weight file, an extra one and a missing manifest are all reported
+    data = bytearray((out / "model.safetensors").read_bytes())
+    data[-1] ^= 1
+    (out / "model.safetensors").write_bytes(bytes(data))
+    assert any("SHA-256" in p for p in verify(str(out))) and main(["verify", str(out)]) == 1
+    (out / "extra.safetensors").write_bytes(b"x")
+    assert any("not in the manifest" in p for p in verify(str(out)))
+    (out / MANIFEST).unlink()
+    assert "no epode_checkpoint.json" in verify(str(out))[0]
+
+
+def test_manifest_follows_the_specification(tmp_path):
+    """With EPODE_SPECS = the specs/ folder of epode-lab/epode: the manifest the converter writes validates against the schema of
+    epode.checkpoint/1. Skipped only when EPODE_SPECS is not set (the cross-repository CI job sets it)."""
+    import json
+
+    specs = os.environ.get("EPODE_SPECS")
+    if not specs:
+        pytest.skip("EPODE_SPECS is not set")
+    import jsonschema
+
+    from epode_infer.checkpoint import MANIFEST
+
+    with open(os.path.join(specs, "schemas", "checkpoint-manifest-1.schema.json")) as f:
+        schema = json.load(f)
+    src, out = tmp_path / "train.pt", tmp_path / "out"
+    torch.save({"model": _sd()}, src)
+    assert main(["convert", str(src), str(out), "--max-shard-gb", "0.00000001"]) == 0          # shards: several weight files
+    man = json.loads((out / MANIFEST).read_text())
+    assert len(man["weights"]) > 1 and man["schema"] == schema["title"]
+    assert sorted(e.message for e in jsonschema.Draft202012Validator(schema).iter_errors(man)) == []

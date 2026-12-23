@@ -2,16 +2,28 @@
 
     python -m epode_infer.server --ckpt odyssey15b_safetensors/ --tokenizer tokenizer.json --port 8000
 
-Endpoints (request and response shapes follow the OpenAI API, so standard clients work):
+Endpoints (request and response shapes follow the OpenAI API, so standard clients work; the exact subset is written down in
+the Inference API specification, epode-lab/epode ``specs/``):
 
     GET  /v1/models
     POST /v1/completions          prompt (string or list of strings), max_tokens, temperature, top_p, stop, seed, stream
-    POST /v1/chat/completions     messages, max_completion_tokens (or max_tokens), temperature, top_p, stop, seed, stream
+    POST /v1/chat/completions     messages, max_completion_tokens (or max_tokens), temperature, top_p, stop, seed, stream,
+                                  tools, tool_choice ("auto" or "none")
     GET  /health
 
-Extensions accepted in the request body: top_k, min_p, repetition_penalty, no_repeat_ngram_size, dry_multiplier.
-``frequency_penalty`` and ``presence_penalty`` are applied as in the OpenAI definition. Streaming uses server-sent events
-ending with ``data: [DONE]``.
+Extensions accepted in the request body: top_k, min_p, repetition_penalty, no_repeat_ngram_size, dry_multiplier and
+stop_token_ids (token ids that end the reply like the end token, for chat models whose end-of-turn token is not the
+tokenizer's end token). ``frequency_penalty`` and ``presence_penalty`` are applied as in the OpenAI definition. Streaming
+uses server-sent events ending with ``data: [DONE]``.
+
+Tool calling follows the Hermes convention the Epode chat models are trained on. The function signatures of ``tools`` are
+written into the system block inside <tools></tools>; assistant messages may carry ``tool_calls`` and ``tool`` messages
+carry results, which are rendered as <tool_call> and <tool_response> blocks; <tool_call> blocks in the model's reply come
+back as OpenAI ``tool_calls`` with ``finish_reason: "tool_calls"``. The server does not constrain decoding: whether the
+model calls a tool, and whether the call is valid JSON, is up to the model. A reply with a block that cannot be read is
+returned as plain text, unchanged. ``tool_choice`` values that would force a call are refused with 400, like every other
+field the server knows but does not implement (n > 1, logprobs, a non-text response_format): nothing asked for is
+dropped silently.
 
 Requests are served one at a time (the model is not shared between threads); the server itself is threaded so that a
 slow client does not block the listener. Uses only the standard library on top of the model's dependencies.
@@ -21,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import threading
 import time
 import uuid
@@ -31,8 +44,22 @@ from .generation import generate_text, stream_text
 from .sampling import SamplingConfig
 
 MAX_STOP = 4
+MAX_STOP_IDS = 16
+# A chat layout: one format string per role, the text that opens the reply, and the stop strings that end it. Optional:
+# "bos" (text before the first turn) and "assistant_end" (text after an assistant turn of the history).
 DEFAULT_CHAT = {"user": "<|user|>\n{content}", "assistant": "<|assistant|>\n{content}", "system": "<|system|>\n{content}",
                 "generation_prompt": "<|assistant|>\n", "stop": ["<|user|>", "<|system|>"]}
+# The layout the Epode chat models are trained on (the same text as compat/chat_template.jinja in epode-eval gives): a start
+# token, and <|reserved_0|> after every assistant turn. Serve it with stop_token_ids 9 0 4 (--chat-format epode sets both).
+EPODE_CHAT = dict(DEFAULT_CHAT, bos="<|eot|>", assistant_end="<|reserved_0|>")
+EPODE_STOP_IDS = (9, 0, 4)
+
+# Hermes-style tool prompt, byte for byte the text of the training renderer (epode-posttraining, data/ody_chat.py).
+TOOLS_HEAD = ("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function "
+              "signatures within <tools></tools> XML tags:\n<tools>")
+TOOLS_TAIL = ("\n</tools>\n\nFor each function call, return a json object with function name and arguments within "
+              "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>")
+TOOL_CALL = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S)
 
 
 class BadRequest(ValueError):
@@ -77,24 +104,175 @@ def stops_from_request(body: Dict) -> List[str]:
     return [s for s in stop if s]
 
 
-def render_chat(messages: List[Dict], tokenizer, template: Dict) -> Tuple[str, List[str]]:
-    """Prompt text for a chat request, and the stop strings that end the assistant's turn."""
+def stop_ids_from_request(body: Dict, default: Tuple[int, ...] = ()) -> Tuple[int, ...]:
+    ids = body.get("stop_token_ids")
+    if ids is None:
+        return tuple(default)
+    if not isinstance(ids, list) or not all(isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in ids):
+        raise BadRequest("stop_token_ids must be a list of token ids")
+    if len(ids) > MAX_STOP_IDS:
+        raise BadRequest(f"at most {MAX_STOP_IDS} stop_token_ids")
+    return tuple(ids)
+
+
+def check_supported(body: Dict) -> None:
+    """Refuse what the server knows but does not implement, instead of answering as if it had been done."""
+    if body.get("n") not in (None, 1):
+        raise BadRequest("n must be 1")
+    if body.get("logprobs") or body.get("top_logprobs"):
+        raise BadRequest("logprobs are not supported")
+    fmt = body.get("response_format")
+    if fmt is not None and not (isinstance(fmt, dict) and fmt.get("type") in (None, "text")):
+        raise BadRequest("response_format other than text is not supported")
+
+
+def tools_from_request(body: Dict) -> Optional[List[Dict]]:
+    """The function definitions to show the model, or None (no tools, or tool_choice "none")."""
+    tools, choice = body.get("tools"), body.get("tool_choice")
+    if choice not in (None, "auto", "none"):
+        raise BadRequest('tool_choice must be "auto" or "none": this server cannot force a tool call')
+    if tools is None:
+        return None
+    if not isinstance(tools, list):
+        raise BadRequest("tools must be a list")
+    for t in tools:
+        if not isinstance(t, dict) or t.get("type", "function") != "function":
+            raise BadRequest("each tool must be an object of type function")
+        fn = t.get("function")
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
+            raise BadRequest("each tool needs a function with a name")
+    return list(tools) if tools and choice != "none" else None
+
+
+def _text(content, what: str) -> str:
+    """Message content as one string: a string, or OpenAI text parts joined."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and all(isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str)
+                                         for c in content):
+        return "".join(c["text"] for c in content)
+    raise BadRequest(f"{what} needs string content (or text parts)")
+
+
+def check_messages(messages) -> List[Dict]:
+    """Validated copies of the messages: roles system, user, assistant and tool; an assistant message may carry tool_calls
+    instead of (or after) its text."""
     if not isinstance(messages, list) or not messages:
         raise BadRequest("messages must be a non-empty list")
+    out = []
     for m in messages:
-        if not isinstance(m, dict) or m.get("role") not in ("system", "user", "assistant") or not isinstance(m.get("content"), str):
-            raise BadRequest("each message needs a role (system, user or assistant) and string content")
+        role = m.get("role") if isinstance(m, dict) else None
+        if role in ("system", "user"):
+            out.append({"role": role, "content": _text(m.get("content"), f"a {role} message")})
+        elif role == "tool":
+            out.append({"role": "tool", "content": _text(m.get("content"), "a tool message")})
+        elif role == "assistant":
+            calls = m.get("tool_calls")
+            if calls is not None and not isinstance(calls, list):
+                raise BadRequest("tool_calls must be a list")
+            norm = []
+            for c in calls or []:
+                fn = c.get("function") if isinstance(c, dict) else None
+                if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+                    raise BadRequest("each tool call needs a function with a name")
+                args = fn.get("arguments", {})
+                if not isinstance(args, (str, dict)):
+                    raise BadRequest("tool call arguments must be a JSON string or an object")
+                norm.append({"id": c.get("id"), "type": "function", "function": {"name": fn["name"], "arguments": args}})
+            content = m.get("content")
+            text = "" if content is None and norm else _text(content, "an assistant message without tool_calls")
+            out.append({"role": "assistant", "content": text, **({"tool_calls": norm} if norm else {})})
+        else:
+            raise BadRequest("each message needs a role (system, user, assistant or tool)")
+    return out
+
+
+def tool_call_text(calls: List[Dict]) -> str:
+    def one(c):
+        fn = c["function"]
+        args = fn["arguments"] if isinstance(fn["arguments"], str) else json.dumps(fn["arguments"], ensure_ascii=False)
+        return '<tool_call>\n{"name": "' + fn["name"] + '", "arguments": ' + (args or "{}") + "}\n</tool_call>"
+    return "\n".join(one(c) for c in calls)
+
+
+def render_builtin(messages: List[Dict], tools: Optional[List[Dict]], template: Dict) -> str:
+    """Prompt text in a layout dict (DEFAULT_CHAT, EPODE_CHAT or the caller's), with tools in the Hermes convention."""
+    msgs, system = list(messages), ""
+    if msgs and msgs[0]["role"] == "system":
+        system, msgs = msgs[0]["content"], msgs[1:]
+    if tools:
+        system = (system + "\n\n" if system else "") + TOOLS_HEAD + "".join("\n" + json.dumps(t, ensure_ascii=False) for t in tools) + TOOLS_TAIL
+    parts = [template.get("bos", "")]
+    if system:
+        parts.append(template["system"].format(content=system))
+    k = 0
+    while k < len(msgs):
+        m = msgs[k]
+        if m["role"] == "assistant":
+            text, calls = m["content"], m.get("tool_calls") or []
+            if calls:
+                text += ("\n" if text else "") + tool_call_text(calls)
+            parts.append(template["assistant"].format(content=text) + template.get("assistant_end", ""))
+            k += 1
+        elif m["role"] == "tool":                             # consecutive results are one user turn
+            seg = []
+            while k < len(msgs) and msgs[k]["role"] == "tool":
+                seg.append("<tool_response>\n" + msgs[k]["content"] + "\n</tool_response>")
+                k += 1
+            parts.append(template["user"].format(content="\n".join(seg)))
+        else:
+            parts.append(template[m["role"]].format(content=m["content"]))
+            k += 1
+    return "".join(parts) + template["generation_prompt"]
+
+
+def render_chat(messages: List[Dict], tokenizer, template: Dict, tools: Optional[List[Dict]] = None) -> Tuple[str, List[str]]:
+    """Prompt text for a chat request, and the stop strings that end the assistant's turn. A tokenizer that has its own
+    chat template renders the request (tools included, if the template takes them); otherwise the layout dict does."""
+    msgs = check_messages(messages)
     if getattr(tokenizer, "chat_template", None):
-        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True), []
-    parts = [template[m["role"]].format(content=m["content"]) for m in messages]
-    return "".join(parts) + template["generation_prompt"], list(template["stop"])
+        return tokenizer.apply_chat_template(msgs, tools=tools or None, tokenize=False, add_generation_prompt=True), []
+    return render_builtin(msgs, tools, template), list(template["stop"])
+
+
+def parse_tool_calls(text: str) -> Tuple[str, Optional[List[Dict]]]:
+    """(text without its <tool_call> blocks, the calls as [{"name", "arguments"}]) of a reply. Returns (text, None), text
+    unchanged, when there is no block, when a block is not a JSON object with a string name and an arguments object, or
+    when a <tool_call> is left open: the client then sees exactly what the model wrote."""
+    blocks = TOOL_CALL.findall(text)
+    if not blocks or "<tool_call>" in TOOL_CALL.sub("", text):
+        return text, None
+    calls = []
+    for b in blocks:
+        try:
+            d = json.loads(b)
+        except ValueError:
+            return text, None
+        if not isinstance(d, dict) or not isinstance(d.get("name"), str) or not isinstance(d.get("arguments", {}), dict):
+            return text, None
+        calls.append({"name": d["name"], "arguments": d.get("arguments", {})})
+    return TOOL_CALL.sub("", text).strip(), calls
+
+
+def assistant_message(text: str, finish: str, want_calls: bool) -> Tuple[Dict, str]:
+    """The response message and finish reason of one reply; tool calls are read only when the request offered tools."""
+    content, calls = parse_tool_calls(text) if want_calls else (text, None)
+    if not calls:
+        return {"role": "assistant", "content": text}, finish
+    tc = [{"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+           "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)}} for c in calls]
+    return {"role": "assistant", "content": content or None, "tool_calls": tc}, "tool_calls"
 
 
 class EpodeServer:
-    def __init__(self, model, tokenizer, model_name: str = "epode", chat_template: Optional[Dict] = None, max_tokens_cap: int = 4096):
+    def __init__(self, model, tokenizer, model_name: str = "epode", chat_template: Optional[Dict] = None, max_tokens_cap: int = 4096,
+                 stop_token_ids: Tuple[int, ...] = ()):
+        """chat_template: a layout dict (see DEFAULT_CHAT); a tokenizer with its own Jinja chat_template takes precedence.
+        stop_token_ids: applied to every request that does not send its own."""
         self.model, self.tokenizer, self.name = model, tokenizer, model_name
         self.template = chat_template or DEFAULT_CHAT
         self.cap = max_tokens_cap
+        self.stop_ids = tuple(stop_token_ids)
         self.lock = threading.Lock()
 
     def _max_tokens(self, body: Dict, *keys: str) -> int:
@@ -117,25 +295,32 @@ class EpodeServer:
         prompts = [prompts] if isinstance(prompts, str) else prompts
         if not isinstance(prompts, list) or not prompts or not all(isinstance(p, str) for p in prompts):
             raise BadRequest("prompt must be a string or a non-empty list of strings")
+        check_supported(body)
         return prompts, self._max_tokens(body, "max_tokens"), sampling_from_request(body), stops_from_request(body)
 
     def chat(self, body: Dict):
-        prompt, extra_stop = render_chat(body.get("messages"), self.tokenizer, self.template)
+        """(prompt, max tokens, sampling, stop strings, whether tool calls are to be read from the reply)."""
+        check_supported(body)
+        tools = tools_from_request(body)
+        prompt, extra_stop = render_chat(body.get("messages"), self.tokenizer, self.template, tools)
         stops = stops_from_request(body)
-        return prompt, self._max_tokens(body, "max_completion_tokens", "max_tokens"), sampling_from_request(body), (stops + extra_stop)
+        return (prompt, self._max_tokens(body, "max_completion_tokens", "max_tokens"), sampling_from_request(body), (stops + extra_stop),
+                bool(tools))
 
-    def run(self, prompts: List[str], max_tokens: int, cfg: SamplingConfig, stops: List[str], seed):
-        """Returns [(text, finish_reason)]: "stop" when a stop string or the end token ended the text, else "length"."""
+    def run(self, prompts: List[str], max_tokens: int, cfg: SamplingConfig, stops: List[str], seed, stop_ids: Tuple[int, ...] = ()):
+        """Returns [(text, finish_reason)]: "stop" when a stop string or an end token ended the text, else "length"."""
         with self.lock:
-            texts = generate_text(self.model, self.tokenizer, prompts, max_new_tokens=max_tokens, sampling=cfg, stop=stops, seed=seed)
+            texts = generate_text(self.model, self.tokenizer, prompts, max_new_tokens=max_tokens, sampling=cfg, stop=stops, seed=seed,
+                                  stop_token_ids=stop_ids)
         out = []
         for t in texts:
             out.append((t, "length" if self._count(t) >= max_tokens else "stop"))
         return out
 
-    def stream(self, prompt: str, max_tokens: int, cfg: SamplingConfig, stops: List[str], seed):
+    def stream(self, prompt: str, max_tokens: int, cfg: SamplingConfig, stops: List[str], seed, stop_ids: Tuple[int, ...] = ()):
         with self.lock:
-            yield from stream_text(self.model, self.tokenizer, prompt, max_new_tokens=max_tokens, sampling=cfg, stop=stops, seed=seed, timeout=600)
+            yield from stream_text(self.model, self.tokenizer, prompt, max_new_tokens=max_tokens, sampling=cfg, stop=stops, seed=seed, timeout=600,
+                                   stop_token_ids=stop_ids)
 
 
 def _handler(srv: EpodeServer):
@@ -169,20 +354,22 @@ def _handler(srv: EpodeServer):
                 body = json.loads(self.rfile.read(n) or b"{}")
                 if not isinstance(body, dict):
                     raise BadRequest("the request body must be a JSON object")
+                want_calls = False
                 if self.path == "/v1/completions":
                     prompts, mt, cfg, stops = srv.complete(body)
                     chat = False
                 elif self.path == "/v1/chat/completions":
-                    prompt, mt, cfg, stops = srv.chat(body)
+                    prompt, mt, cfg, stops, want_calls = srv.chat(body)
                     prompts, chat = [prompt], True
                 else:
                     return self._error(404, "not found")
                 seed = body.get("seed")
+                stop_ids = stop_ids_from_request(body, srv.stop_ids)
                 if body.get("stream"):
                     if len(prompts) != 1:
                         raise BadRequest("streaming takes one prompt")
-                    return self._stream(prompts[0], mt, cfg, stops, seed, chat)
-                results = srv.run(prompts, mt, cfg, stops, seed)
+                    return self._stream(prompts[0], mt, cfg, stops, seed, chat, stop_ids, want_calls)
+                results = srv.run(prompts, mt, cfg, stops, seed, stop_ids)
             except BadRequest as e:
                 return self._error(400, str(e))
             except json.JSONDecodeError:
@@ -194,14 +381,16 @@ def _handler(srv: EpodeServer):
             c_tok = sum(srv._count(t) for t, _ in results)
             usage = {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": p_tok + c_tok}
             if chat:
-                choices = [{"index": i, "message": {"role": "assistant", "content": t}, "finish_reason": r}
-                           for i, (t, r) in enumerate(results)]
+                choices = []
+                for i, (t, r) in enumerate(results):
+                    msg, finish = assistant_message(t, r, want_calls)
+                    choices.append({"index": i, "message": msg, "finish_reason": finish})
                 return self._json(200, {"id": rid, "object": "chat.completion", "created": now, "model": srv.name,
                                         "choices": choices, "usage": usage})
             choices = [{"index": i, "text": t, "finish_reason": r, "logprobs": None} for i, (t, r) in enumerate(results)]
             self._json(200, {"id": rid, "object": "text_completion", "created": now, "model": srv.name, "choices": choices, "usage": usage})
 
-        def _stream(self, prompt, mt, cfg, stops, seed, chat):
+        def _stream(self, prompt, mt, cfg, stops, seed, chat, stop_ids=(), want_calls=False):
             rid, now = f"{'chatcmpl' if chat else 'cmpl'}-{uuid.uuid4().hex[:24]}", int(time.time())
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -214,9 +403,11 @@ def _handler(srv: EpodeServer):
                 self.wfile.write(b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
                 self.wfile.flush()
 
-            def chunk(delta_text=None, finish=None, role=False):
+            def chunk(delta_text=None, finish=None, role=False, calls=None):
                 if chat:
                     delta = {"role": "assistant"} if role else ({"content": delta_text} if delta_text is not None else {})
+                    if calls:
+                        delta = {"tool_calls": [dict(c, index=i) for i, c in enumerate(calls)]}
                     choice = {"index": 0, "delta": delta, "finish_reason": finish}
                 else:
                     choice = {"index": 0, "text": delta_text or "", "finish_reason": finish}
@@ -226,7 +417,21 @@ def _handler(srv: EpodeServer):
             if chat:
                 send(chunk(role=True))
             try:
-                for piece in srv.stream(prompt, mt, cfg, stops, seed):
+                if want_calls:
+                    # with tools the reply is generated whole and then sent: whether a piece of text is an answer or the
+                    # start of a call is only known at the end, and a call is sent as one complete tool_calls delta
+                    (text, finish), = srv.run([prompt], mt, cfg, stops, seed, stop_ids)
+                    msg, finish = assistant_message(text, finish, True)
+                    if msg.get("content"):
+                        send(chunk(msg["content"]))
+                    if msg.get("tool_calls"):
+                        send(chunk(calls=msg["tool_calls"]))
+                    send(chunk(None, finish))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                for piece in srv.stream(prompt, mt, cfg, stops, seed, stop_ids):
                     produced.append(piece)
                     send(chunk(piece))
                 finish = "length" if srv._count("".join(produced)) >= mt else "stop"
@@ -256,6 +461,11 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--name", default="odyssey-15b")
     ap.add_argument("--max-tokens", type=int, default=4096)
+    ap.add_argument("--chat-format", choices=("default", "epode"), default="default",
+                    help="chat layout: default, or epode = the layout of the Epode chat models (start token, <|reserved_0|> after "
+                         "assistant turns, stop token ids 9 0 4)")
+    ap.add_argument("--chat-template", help="a Jinja chat template file (for example compat/chat_template.jinja of epode-eval); replaces --chat-format")
+    ap.add_argument("--stop-token-ids", default=None, help="comma-separated token ids that end a reply, for requests that send none")
     a = ap.parse_args(argv)
     import os
 
@@ -263,7 +473,12 @@ def main(argv=None) -> int:
 
     cfg = a.config or os.path.join(os.path.dirname(os.path.abspath(__file__)), "config_odyssey15b.json")
     model, tok = load_odyssey(a.ckpt, cfg, a.tokenizer)
-    httpd = serve(model, tok, a.host, a.port, model_name=a.name, max_tokens_cap=a.max_tokens)
+    if a.chat_template:
+        with open(a.chat_template) as f:
+            tok.chat_template = f.read()
+    stop_ids = tuple(int(x) for x in a.stop_token_ids.split(",")) if a.stop_token_ids else (EPODE_STOP_IDS if a.chat_format == "epode" else ())
+    httpd = serve(model, tok, a.host, a.port, model_name=a.name, max_tokens_cap=a.max_tokens,
+                  chat_template=EPODE_CHAT if a.chat_format == "epode" else None, stop_token_ids=stop_ids)
     print(f"serving {a.name} on http://{a.host}:{a.port}/v1", flush=True)
     try:
         httpd.serve_forever()

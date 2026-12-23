@@ -595,9 +595,14 @@ def _handler(srv: EpodeServer):
     return Handler
 
 
+class _Server(ThreadingHTTPServer):
+    # the standard library listens with a backlog of 5 connections: more clients connecting at once are reset by the kernel
+    request_queue_size = 256
+
+
 def serve(model, tokenizer, host: str = "127.0.0.1", port: int = 8000, **kw) -> ThreadingHTTPServer:
     """Create the server (not started); call ``serve_forever()`` on it, or run it in a thread."""
-    httpd = ThreadingHTTPServer((host, port), _handler(EpodeServer(model, tokenizer, **kw)))
+    httpd = _Server((host, port), _handler(EpodeServer(model, tokenizer, **kw)))
     httpd.daemon_threads = True
     return httpd
 

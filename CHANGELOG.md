@@ -7,7 +7,8 @@
   `finish_reason: "tool_calls"`. Before, `tools` was ignored and a `tool` message was refused.
 - Concurrent requests are batched (`--max-batch`, `--batch-wait-ms`); `GET /metrics` reports requests, errors, batches,
   latency and time-to-first-token percentiles and generated tokens per second. Fixed: token counting in concurrent request
-  threads shared the model's fast tokenizer, which fails when two threads use it at once; it now has its own copy.
+  threads shared the model's fast tokenizer, which fails when two threads use it at once; it now has its own copy. The listener accepts a backlog of 256 connections instead of the standard library's 5,
+  which reset clients when more than a few connected at once.
 - `stop_token_ids` in requests, and `--stop-token-ids`, `--chat-format epode` and `--chat-template` on the command line.
 - Fields the server does not implement are refused with status 400 instead of ignored: `tool_choice` values that force a call,
   `n` > 1, `logprobs`, a non-text `response_format`.

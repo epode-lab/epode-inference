@@ -1,3 +1,5 @@
+# Packaging is the same in every Epode repository (epode specs/development.md): setuptools >= 77, SPDX licence, version from the
+# package, Python 3.10-3.12, every dependency with a lower and an upper bound. Release wheels are built from a tag by CI.
 [build-system]
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
@@ -5,18 +7,33 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "epode-infer"
 dynamic = ["version"]
-description = "Single-GPU inference for Epode language models (Odyssey 15B): fused Triton decode, 4-bit experts, INT8 weights and KV cache"
+description = "Single-GPU inference for Epode language models (Odyssey 15B): fused Triton decode, 4-bit experts, INT8 weights and KV cache; OpenAI-compatible server with tool calling"
 readme = "README.md"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{name = "Yin Li"}]
 requires-python = ">=3.10"
-dependencies = ["torch>=2.8", "transformers>=4.56", "safetensors>=0.4", "triton>=3.4; platform_system == 'Linux'"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["torch>=2.8,<3", "transformers>=4.56,<5", "safetensors>=0.4,<1", "triton>=3.4,<4; platform_system == 'Linux'"]
 
 [project.optional-dependencies]
-marlin = ["vllm>=0.34"]
-dev = ["pytest>=8", "ruff>=0.6", "tokenizers>=0.15"]
+marlin = ["vllm>=0.34,<1"]
+dev = ["pytest>=8,<10", "ruff>=0.6,<1", "tokenizers>=0.19,<0.23", "jsonschema>=4,<5"]
 
 [project.urls]
 Homepage = "https://github.com/epode-lab/epode-inference"
+Source = "https://github.com/epode-lab/epode-inference"
+Issues = "https://github.com/epode-lab/epode-inference/issues"
+Changelog = "https://github.com/epode-lab/epode-inference/blob/main/CHANGELOG.md"
+Specifications = "https://github.com/epode-lab/epode/tree/main/specs"
 Models = "https://github.com/epode-lab/epode"
 
 [tool.setuptools]

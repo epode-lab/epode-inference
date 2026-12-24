@@ -71,6 +71,14 @@ class BadRequest(ValueError):
     pass
 
 
+class Overloaded(RuntimeError):
+    """More requests are in flight than the server admits (HTTP 503 with Retry-After)."""
+
+
+class RequestTimeout(RuntimeError):
+    """A request waited longer than the server's request timeout (HTTP 504); if it had not started, it is never generated."""
+
+
 def sampling_from_request(body: Dict) -> SamplingConfig:
     def num(name, default, lo=None, hi=None, kind=float):
         v = body.get(name, default)
@@ -320,21 +328,28 @@ class Metrics:
 
 
 class _Job:
-    __slots__ = ("prompts", "key", "args", "done", "result", "error")
+    __slots__ = ("prompts", "key", "args", "done", "result", "error", "cancelled")
 
     def __init__(self, prompts, key, args):
         self.prompts, self.key, self.args, self.done, self.result, self.error = prompts, key, args, threading.Event(), None, None
+        self.cancelled = False                     # set when the request timed out before it was generated: the batcher skips it
 
 
 class EpodeServer:
     def __init__(self, model, tokenizer, model_name: str = "epode", chat_template: Optional[Dict] = None, max_tokens_cap: int = 4096,
-                 stop_token_ids: Tuple[int, ...] = (), max_batch: int = 32, batch_wait_ms: float = 5.0):
+                 stop_token_ids: Tuple[int, ...] = (), max_batch: int = 32, batch_wait_ms: float = 5.0, max_pending: int = 64,
+                 request_timeout_s: float = 600.0):
         """chat_template: a layout dict (see DEFAULT_CHAT); a tokenizer with its own Jinja chat_template takes precedence.
         stop_token_ids: applied to every request that does not send its own. max_batch, batch_wait_ms: batching of concurrent
-        requests (max_batch=1 serves them one at a time)."""
+        requests (max_batch=1 serves them one at a time). max_pending: requests admitted at once (waiting or generating); one more
+        is refused with HTTP 503 instead of queueing without bound. request_timeout_s: how long a request may wait for its turn
+        and its result (HTTP 504 after that; a request that had not started is skipped, one that had started finishes its batch)."""
         self.model, self.tokenizer, self.name = model, tokenizer, model_name
         self.template = chat_template or DEFAULT_CHAT
         self.cap = max_tokens_cap
+        self.max_pending, self.timeout = max(1, int(max_pending)), float(request_timeout_s)
+        self._slots = threading.BoundedSemaphore(self.max_pending)
+        self._in_flight, self._flight_lock = 0, threading.Lock()
         self.stop_ids = tuple(stop_token_ids)
         self.lock = threading.Lock()
         self.max_batch, self.wait = max(1, int(max_batch)), max(0.0, batch_wait_ms) / 1000.0
@@ -352,17 +367,35 @@ class EpodeServer:
         self._worker: Optional[threading.Thread] = None
         self._worker_lock = threading.Lock()
 
+    def admit(self) -> bool:
+        """Take a request slot if one is free (never waits)."""
+        if not self._slots.acquire(blocking=False):
+            return False
+        with self._flight_lock:
+            self._in_flight += 1
+        return True
+
+    def release(self):
+        with self._flight_lock:
+            self._in_flight -= 1
+        self._slots.release()
+
+    @property
+    def in_flight(self) -> int:
+        return self._in_flight
+
     def _max_tokens(self, body: Dict, *keys: str) -> int:
+        """The token budget of a request: an integer (not a boolean, a fraction or a string) from 1 to the server's cap; without one,
+        256 or the cap if that is lower."""
         for k in keys:
             if body.get(k) is not None:
-                try:
-                    n = int(body[k])
-                except (TypeError, ValueError):
-                    raise BadRequest(f"{k} must be an integer") from None
+                n = body[k]
+                if isinstance(n, bool) or not isinstance(n, int):
+                    raise BadRequest(f"{k} must be an integer")
                 if not 1 <= n <= self.cap:
                     raise BadRequest(f"{k} must be between 1 and {self.cap}")
                 return n
-        return 256
+        return min(256, self.cap)
 
     def _count(self, text: str) -> int:
         if not text:
@@ -387,11 +420,18 @@ class EpodeServer:
         return (prompt, self._max_tokens(body, "max_completion_tokens", "max_tokens"), sampling_from_request(body), (stops + extra_stop),
                 bool(tools))
 
-    def _generate(self, prompts, max_tokens, cfg, stops, seed, stop_ids):
+    def _generate(self, prompts, max_tokens, cfg, stops, seed, stop_ids, wait=None):
+        if not self.lock.acquire(timeout=-1 if wait is None else max(0.0, wait)):
+            raise RequestTimeout(f"the request waited more than {self.timeout:g} s for the model")
+        try:
+            return self._generate_locked(prompts, max_tokens, cfg, stops, seed, stop_ids)
+        finally:
+            self.lock.release()
+
+    def _generate_locked(self, prompts, max_tokens, cfg, stops, seed, stop_ids):
         t0 = time.time()
-        with self.lock:
-            texts = generate_text(self.model, self.tokenizer, prompts, max_new_tokens=max_tokens, sampling=cfg, stop=stops, seed=seed,
-                                  stop_token_ids=stop_ids)
+        texts = generate_text(self.model, self.tokenizer, prompts, max_new_tokens=max_tokens, sampling=cfg, stop=stops, seed=seed,
+                              stop_token_ids=stop_ids)
         self.metrics.batch(len(prompts), time.time() - t0)
         return [(t, "length" if self._count(t) >= max_tokens else "stop") for t in texts]
 
@@ -400,11 +440,13 @@ class EpodeServer:
         Unseeded requests go through the batcher; seeded ones (whose result must not depend on other requests) run alone."""
         args = (max_tokens, cfg, list(stops), None, tuple(stop_ids))
         if seed is not None or self.max_batch == 1:
-            return self._generate(prompts, max_tokens, cfg, stops, seed, stop_ids)
+            return self._generate(prompts, max_tokens, cfg, stops, seed, stop_ids, wait=self.timeout)
         job = _Job(list(prompts), (max_tokens, repr(cfg), tuple(stops), tuple(stop_ids)), args)
         self._start_worker()
         self.jobs.put(job)
-        job.done.wait()
+        if not job.done.wait(self.timeout):
+            job.cancelled = True
+            raise RequestTimeout(f"no result within {self.timeout:g} s")
         if job.error is not None:
             raise job.error
         return job.result
@@ -419,6 +461,9 @@ class EpodeServer:
         held: List[_Job] = []                                # jobs taken from the queue that did not fit the last batch
         while True:
             first = held.pop(0) if held else self.jobs.get()
+            if first.cancelled:                              # its client has stopped waiting: do not generate it
+                first.done.set()
+                continue
             group, n = [first], len(first.prompts)
             deadline = time.time() + self.wait
             while n < self.max_batch:
@@ -434,6 +479,9 @@ class EpodeServer:
                         j = self.jobs.get(timeout=left)
                     except queue.Empty:
                         break
+                    if j.cancelled:
+                        j.done.set()
+                        continue
                     if j.key != first.key:
                         held.append(j)
                         continue
@@ -442,14 +490,17 @@ class EpodeServer:
                     break
                 group.append(j)
                 n += len(j.prompts)
-            try:
-                out = self._generate([p for j in group for p in j.prompts], *first.args)
-                k = 0
-                for j in group:
-                    j.result, k = out[k:k + len(j.prompts)], k + len(j.prompts)
-            except BaseException as e:                       # every waiting request gets the error, the worker keeps going
-                for j in group:
-                    j.error = e
+            with self.lock:                                  # waiting for the model; a job that timed out meanwhile is dropped here
+                live = [j for j in group if not j.cancelled]
+                try:
+                    if live:
+                        out = self._generate_locked([p for j in live for p in j.prompts], *first.args)
+                        k = 0
+                        for j in live:
+                            j.result, k = out[k:k + len(j.prompts)], k + len(j.prompts)
+                except BaseException as e:                   # every waiting request gets the error, the worker keeps going
+                    for j in live:
+                        j.error = e
             for j in group:
                 j.done.set()
 
@@ -466,29 +517,32 @@ def _handler(srv: EpodeServer):
         def log_message(self, fmt, *args):            # quiet by default
             pass
 
-        def _json(self, code: int, obj: Dict):
+        def _json(self, code: int, obj: Dict, headers: Optional[Dict] = None):
             data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
-        def _error(self, code: int, msg: str):
+        def _error(self, code: int, msg: str, headers: Optional[Dict] = None):
             srv.metrics.error(code)
-            self._json(code, {"error": {"message": msg, "type": "invalid_request_error" if code == 400 else "server_error"}})
+            self._json(code, {"error": {"message": msg, "type": "invalid_request_error" if code == 400 else "server_error"}}, headers)
 
         def do_GET(self):
             if self.path == "/health":
                 return self._json(200, {"status": "ok"})
             if self.path == "/metrics":
-                return self._json(200, srv.metrics.snapshot(srv.jobs.qsize()))
+                return self._json(200, dict(srv.metrics.snapshot(srv.jobs.qsize()), in_flight=srv.in_flight, max_pending=srv.max_pending))
             if self.path == "/v1/models":
                 return self._json(200, {"object": "list", "data": [{"id": srv.name, "object": "model", "owned_by": "epode"}]})
             self._error(404, "not found")
 
         def do_POST(self):
             t_start = time.time()
+            admitted = False
             try:
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n) or b"{}")
@@ -505,6 +559,10 @@ def _handler(srv: EpodeServer):
                     return self._error(404, "not found")
                 seed = body.get("seed")
                 stop_ids = stop_ids_from_request(body, srv.stop_ids)
+                if not srv.admit():                     # bounded: refuse now instead of queueing without limit
+                    return self._error(503, f"the server is at capacity ({srv.max_pending} requests in flight); retry later",
+                                       {"Retry-After": "1"})
+                admitted = True
                 if body.get("stream"):
                     if len(prompts) != 1:
                         raise BadRequest("streaming takes one prompt")
@@ -512,10 +570,15 @@ def _handler(srv: EpodeServer):
                 results = srv.run(prompts, mt, cfg, stops, seed, stop_ids)
             except BadRequest as e:
                 return self._error(400, str(e))
+            except RequestTimeout as e:
+                return self._error(504, str(e))
             except json.JSONDecodeError:
                 return self._error(400, "the request body is not valid JSON")
             except Exception as e:                       # never leak a traceback to the client
                 return self._error(500, f"{type(e).__name__}")
+            finally:
+                if admitted:
+                    srv.release()
             rid, now = f"{'chatcmpl' if chat else 'cmpl'}-{uuid.uuid4().hex[:24]}", int(time.time())
             p_tok = sum(srv._count(p) for p in prompts)
             c_tok = sum(srv._count(t) for t, _ in results)
@@ -601,8 +664,10 @@ class _Server(ThreadingHTTPServer):
 
 
 def serve(model, tokenizer, host: str = "127.0.0.1", port: int = 8000, **kw) -> ThreadingHTTPServer:
-    """Create the server (not started); call ``serve_forever()`` on it, or run it in a thread."""
-    httpd = _Server((host, port), _handler(EpodeServer(model, tokenizer, **kw)))
+    """Create the server (not started); call ``serve_forever()`` on it, or run it in a thread. ``httpd.epode`` is its EpodeServer."""
+    srv = EpodeServer(model, tokenizer, **kw)
+    httpd = _Server((host, port), _handler(srv))
+    httpd.epode = srv
     httpd.daemon_threads = True
     return httpd
 
@@ -610,8 +675,10 @@ def serve(model, tokenizer, host: str = "127.0.0.1", port: int = 8000, **kw) -> 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m epode_infer.server")
     ap.add_argument("--ckpt", required=True, help="safetensors file or folder (or a .pt checkpoint, weights-only load)")
-    ap.add_argument("--config", help="model config JSON (default: the Odyssey 15B config shipped with the package)")
-    ap.add_argument("--tokenizer", required=True, help="tokenizer.json")
+    ap.add_argument("--config", help="model config JSON (default: the config in the folder's epode_checkpoint.json, else the Odyssey 15B "
+                                     "config shipped with the package)")
+    ap.add_argument("--tokenizer", help="tokenizer.json (default: tokenizer.json in the checkpoint folder)")
+    ap.add_argument("--cpu", action="store_true", help="run on the CPU in float32, no GPU: for small models such as Tiny Epode")
     ap.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 only behind your own access control")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--name", default="odyssey-15b")
@@ -623,20 +690,31 @@ def main(argv=None) -> int:
     ap.add_argument("--stop-token-ids", default=None, help="comma-separated token ids that end a reply, for requests that send none")
     ap.add_argument("--max-batch", type=int, default=32, help="prompts generated together from concurrent requests (1 = one at a time)")
     ap.add_argument("--batch-wait-ms", type=float, default=5.0, help="how long a request waits for others to batch with")
+    ap.add_argument("--max-pending", type=int, default=64, help="requests admitted at once; one more gets HTTP 503 with Retry-After")
+    ap.add_argument("--request-timeout", type=float, default=600.0, help="seconds a request may wait for its result (then HTTP 504)")
     a = ap.parse_args(argv)
     import os
 
     from .load import load_odyssey
 
-    cfg = a.config or os.path.join(os.path.dirname(os.path.abspath(__file__)), "config_odyssey15b.json")
-    model, tok = load_odyssey(a.ckpt, cfg, a.tokenizer)
+    cfg = a.config
+    manifest = os.path.join(a.ckpt, "epode_checkpoint.json")
+    if cfg is None and os.path.isfile(manifest):
+        with open(manifest) as f:
+            cfg = json.load(f).get("config")
+    if cfg is None:
+        cfg = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config_odyssey15b.json")
+    tokenizer = a.tokenizer or os.path.join(a.ckpt, "tokenizer.json")
+    if not os.path.isfile(tokenizer):
+        ap.error(f"no tokenizer: pass --tokenizer (there is no {tokenizer})")
+    model, tok = load_odyssey(a.ckpt, cfg, tokenizer, cpu=a.cpu)
     if a.chat_template:
         with open(a.chat_template) as f:
             tok.chat_template = f.read()
     stop_ids = tuple(int(x) for x in a.stop_token_ids.split(",")) if a.stop_token_ids else (EPODE_STOP_IDS if a.chat_format == "epode" else ())
     httpd = serve(model, tok, a.host, a.port, model_name=a.name, max_tokens_cap=a.max_tokens,
                   chat_template=EPODE_CHAT if a.chat_format == "epode" else None, stop_token_ids=stop_ids, max_batch=a.max_batch,
-                  batch_wait_ms=a.batch_wait_ms)
+                  batch_wait_ms=a.batch_wait_ms, max_pending=a.max_pending, request_timeout_s=a.request_timeout)
     print(f"serving {a.name} on http://{a.host}:{a.port}/v1", flush=True)
     try:
         httpd.serve_forever()

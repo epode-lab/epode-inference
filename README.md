@@ -3,6 +3,18 @@
 Inference for the [Epode](https://github.com/epode-lab/epode) language models. Models, training and evaluation live in
 [epode-lab/epode](https://github.com/epode-lab/epode); this repository is the inference path.
 
+## Install
+
+From a release wheel, with one command (Python 3.10 to 3.12; the releases list the wheel of each version with its `SHA256SUMS`):
+
+```bash
+pip install https://github.com/epode-lab/epode-inference/releases/download/v0.2.0/epode_infer-0.2.0-py3-none-any.whl
+```
+
+Install PyTorch for your CUDA (or CPU) build first; the Marlin 4-bit expert kernel needs the `[marlin]` extra (vLLM).
+For development, from a checkout: `pip install -e ".[dev]"`. To try it without a GPU or private weights, [Tiny Epode](https://github.com/epode-lab/epode/blob/main/tiny/README.md)
+trains a small Epode model on a CPU in a few minutes and runs this package against it.
+
 ## Odyssey 15B
 
 A single-GPU inference path for Odyssey 15B (15.1B total / 1.87B active parameters, 80 routed experts top-2 plus a shared expert).
@@ -187,10 +199,14 @@ function-calling tasks of [epode-eval](https://github.com/epode-lab/epode-eval) 
 
 ```bash
 python -m epode_infer.server --ckpt odyssey_chat_safetensors/ --tokenizer tokenizer.json --chat-format epode   # chat models
+python -m epode_infer.server --ckpt tiny_run/checkpoints/tiny-epode-chat --cpu --chat-format epode      # a small model on the CPU
 ```
 
 `--chat-format epode` renders the layout of the chat models (the same text as their Jinja chat template) and ends replies
 at their end-of-turn tokens; `--chat-template FILE.jinja` uses a template file instead.
+`--cpu` runs the model on the CPU in float32 (for small models such as [Tiny Epode](https://github.com/epode-lab/epode/blob/main/tiny/README.md)).
+Without `--config` and `--tokenizer`, the configuration is read from the folder's `epode_checkpoint.json` and the tokenizer
+from its `tokenizer.json`.
 
 What the server does not do: it does not constrain decoding, so whether the model calls a tool and whether the call is
 valid JSON is up to the model (a reply with an unreadable call is returned as text, unchanged); with tools in the request

@@ -130,3 +130,34 @@ def test_manifest_follows_the_specification(tmp_path):
     man = json.loads((out / MANIFEST).read_text())
     assert len(man["weights"]) > 1 and man["schema"] == schema["title"]
     assert sorted(e.message for e in jsonschema.Draft202012Validator(schema).iter_errors(man)) == []
+
+
+def test_cpu_load_from_a_checkpoint_folder_with_its_manifest_config(tmp_path):
+    """load_odyssey(cpu=True) runs a small model on the CPU in float32, with the configuration of the folder's manifest (the model's
+    own keyword arguments) as well as the training format ({"vocab", "top_k", ...}); its logits equal the saved model's."""
+    pytest.importorskip("transformers")
+    from conftest import _tiny_model
+
+    from epode_infer.checkpoint import write_manifest
+    from epode_infer.load import load_odyssey, model_kwargs
+    cfg = dict(vocab_size=64, d=64, n_layer=4, n_head=4, n_kv=2, head_dim=16, n_dense=1, dense_ff=128, n_exp=8, moe_top_k=2,
+               exp_ff=32, shared_ff=32, seq=256, window=8, global_every=2, eos_token_id=1, pad_token_id=0, bos_token_id=0)
+    m = _tiny_model()
+    sd = inference_weights(m.state_dict())
+    files = save_safetensors(sd, str(tmp_path))
+    write_manifest(str(tmp_path), files, sd, config=cfg)
+    train_format = {k: v for k, v in cfg.items() if k not in ("vocab_size", "moe_top_k")}
+    train_format.update(vocab=64, top_k=2)
+    assert model_kwargs(train_format) == model_kwargs(cfg) == cfg
+    tok = tmp_path / "tokenizer.json"
+    from tokenizers import Tokenizer, models
+    Tokenizer(models.WordLevel({"<|eot|>": 0, "a": 1}, unk_token="<|eot|>")).save(str(tok))
+    x = torch.tensor([[0, 5, 9, 3, 7]])
+    with torch.no_grad():
+        want = m(x).logits
+    for c in (cfg, train_format):
+        got_model, _ = load_odyssey(str(tmp_path), c, str(tok), cpu=True)
+        assert next(got_model.parameters()).device.type == "cpu"
+        assert all(p.dtype == torch.float32 for p in got_model.parameters())
+        with torch.no_grad():
+            assert torch.allclose(got_model(x).logits, want, atol=1e-5)

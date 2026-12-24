@@ -80,3 +80,50 @@ def test_a_request_that_waits_too_long_gets_504_and_is_not_generated(server, see
     assert srv.metrics.batches == 0 and srv.in_flight == 0
     code, _, _ = post(url, {"prompt": "w5 w6", "max_tokens": 2})
     assert code == 200 and srv.metrics.batches == 1
+
+
+def test_models_list_reports_the_weights_being_served(server):
+    url, _ = server(checkpoint={"schema": "epode.checkpoint/1", "sha256": ["a" * 64]})
+    with urllib.request.urlopen(url + "/v1/models", timeout=10) as r:
+        entry = json.loads(r.read())["data"][0]
+    assert entry["id"] == "tiny" and entry["checkpoint"]["sha256"] == ["a" * 64]
+    url2, _ = server()
+    with urllib.request.urlopen(url2 + "/v1/models", timeout=10) as r:
+        assert "checkpoint" not in json.loads(r.read())["data"][0]                # nothing claimed without a verified checkpoint
+
+
+def test_command_line_refuses_a_checkpoint_that_does_not_match_its_manifest(tmp_path, tiny_model):
+    from epode_infer.checkpoint import inference_weights, save_safetensors, write_manifest
+    from epode_infer.server import main
+    sd = inference_weights(tiny_model.state_dict())
+    files = save_safetensors(sd, str(tmp_path))
+    write_manifest(str(tmp_path), files, sd, config={"vocab_size": 64})
+    (tmp_path / "tokenizer.json").write_text("{}")
+    with open(tmp_path / files[0], "r+b") as f:                                   # one byte changed after the manifest was written
+        f.seek(100)
+        b = f.read(1)
+        f.seek(100)
+        f.write(bytes([b[0] ^ 1]))
+    with pytest.raises(SystemExit):
+        main(["--ckpt", str(tmp_path), "--cpu"])
+
+
+def test_a_stream_that_waits_too_long_gets_a_plain_504(server):
+    url, srv = server(request_timeout_s=0.3)
+    srv.lock.acquire()
+    try:
+        t0 = time.time()
+        code, body, headers = post(url, {"prompt": "w5 w6", "max_tokens": 2, "stream": True})
+        assert code == 504 and "application/json" in headers.get("Content-Type", "") and time.time() - t0 < 5
+    finally:
+        srv.lock.release()
+    assert srv.in_flight == 0
+
+
+def test_token_counts_and_finish_reason_come_from_the_generation(tiny_model, tiny_tokenizer, server):
+    from epode_infer.generation import generate_text
+    d = generate_text(tiny_model, tiny_tokenizer, ["w5 w6", "w7"], max_new_tokens=3, details=True)
+    assert [x["completion_tokens"] for x in d] == [3, 3] and {x["finish_reason"] for x in d} == {"length"}
+    url, _ = server()
+    code, body, _ = post(url, {"prompt": "w5 w6", "max_tokens": 3})
+    assert code == 200 and body["usage"]["completion_tokens"] == 3 and body["choices"][0]["finish_reason"] == "length"

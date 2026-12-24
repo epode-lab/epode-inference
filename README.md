@@ -206,7 +206,9 @@ python -m epode_infer.server --ckpt tiny_run/checkpoints/tiny-epode-chat --cpu -
 at their end-of-turn tokens; `--chat-template FILE.jinja` uses a template file instead.
 `--cpu` runs the model on the CPU in float32 (for small models such as [Tiny Epode](https://github.com/epode-lab/epode/blob/main/tiny/README.md)).
 Without `--config` and `--tokenizer`, the configuration is read from the folder's `epode_checkpoint.json` and the tokenizer
-from its `tokenizer.json`.
+from its `tokenizer.json`. A folder with a manifest is checked against it before the server starts (a mismatch stops it), and
+`GET /v1/models` then lists the weights' SHA-256, which epode-eval records as the identity of the model it evaluated.
+`--no-verify` skips the check (it reads every weight file once) and lists no hashes.
 
 What the server does not do: it does not constrain decoding, so whether the model calls a tool and whether the call is
 valid JSON is up to the model (a reply with an unreadable call is returned as text, unchanged); with tools in the request

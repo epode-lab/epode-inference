@@ -59,11 +59,16 @@ def generate_text(
     stop: Sequence[str] = (),
     seed: Optional[int] = None,
     stop_token_ids: Sequence[int] = (),
-) -> List[str]:
+    details: bool = False,
+):
     """Complete each prompt; returns the generated text only (prompt removed, cut before the first stop string).
 
     ``stop_token_ids`` end a text like the end token does: generation of a row stops at the first of them and the token itself is
-    not part of the text (chat models whose end-of-turn token is not the tokenizer's end token need this)."""
+    not part of the text (chat models whose end-of-turn token is not the tokenizer's end token need this).
+
+    ``details=True`` returns, per prompt, ``{"text", "completion_tokens", "finish_reason"}`` taken from the generation itself:
+    the number of tokens the model produced (the end token not counted), and "stop" when an end token or a stop string ended
+    the text, "length" when the token limit did. Counting the decoded text again can differ from both."""
     single = isinstance(prompts, str)
     texts = [prompts] if single else list(prompts)
     sampling = sampling or SamplingConfig()
@@ -83,11 +88,18 @@ def generate_text(
     results = []
     for row in new.tolist():
         cut = next((i for i, t in enumerate(row) if t in ends), None)
+        produced = cut if cut is not None else len(row)
         if cut is not None:
             row = row[:cut]
         s = StopStrings(stop)
         text, _ = s.feed(tokenizer.decode(row, skip_special_tokens=True))
-        results.append(text if s.finished else text + s.flush())
+        text = text if s.finished else text + s.flush()
+        if details:
+            ended = cut is not None or s.finished
+            results.append({"text": text, "completion_tokens": produced,
+                            "finish_reason": "stop" if ended or produced < max_new_tokens else "length"})
+        else:
+            results.append(text)
     return results
 
 
@@ -102,8 +114,10 @@ def stream_text(
     seed: Optional[int] = None,
     timeout: Optional[float] = None,
     stop_token_ids: Sequence[int] = (),
+    details: Optional[dict] = None,
 ) -> Iterator[str]:
     """Yield the completion of one prompt piece by piece as it is decoded, cut before the first stop string or stop token.
+    ``details``: a dict that receives ``completion_tokens`` and ``finish_reason`` from the generation itself when the stream ends.
 
     Generation runs in a background thread and stops early when a stop string appears. Streaming always uses
     transformers' generate (the CUDA-graph path returns all tokens at once).
@@ -115,10 +129,18 @@ def stream_text(
         torch.manual_seed(seed)
     dev = next(model.parameters()).device
     enc = tokenizer(prompt, return_tensors="pt")
-    drop = set(_end_ids(tokenizer, stop_token_ids)) if stop_token_ids else set()
+    ends = set(_end_ids(tokenizer, stop_token_ids))
+    drop = ends if stop_token_ids else set()
+    seen = {"tokens": 0, "ended": False}
 
     class _Streamer(TextIteratorStreamer):
         def put(self, value):                                # a stop token ends the text and is not shown
+            if not (self.skip_prompt and self.next_tokens_are_prompt):
+                for t in value.flatten().tolist():           # what the model produced, counted as it is produced
+                    if t in ends:
+                        seen["ended"] = True
+                    elif not seen["ended"]:
+                        seen["tokens"] += 1
             if drop and not (self.skip_prompt and self.next_tokens_are_prompt):
                 keep = [t for t in value.flatten().tolist() if t not in drop]
                 if not keep:
@@ -168,5 +190,9 @@ def stream_text(
             for _ in streamer:                               # drain until the worker signals the end
                 pass
         worker.join()
+        if details is not None:
+            ended = seen["ended"] or stops.finished
+            details.update(completion_tokens=seen["tokens"],
+                           finish_reason="stop" if ended or seen["tokens"] < max_new_tokens else "length")
     if errors:
         raise errors[0]

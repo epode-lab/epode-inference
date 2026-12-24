@@ -338,13 +338,16 @@ class _Job:
 class EpodeServer:
     def __init__(self, model, tokenizer, model_name: str = "epode", chat_template: Optional[Dict] = None, max_tokens_cap: int = 4096,
                  stop_token_ids: Tuple[int, ...] = (), max_batch: int = 32, batch_wait_ms: float = 5.0, max_pending: int = 64,
-                 request_timeout_s: float = 600.0):
+                 request_timeout_s: float = 600.0, checkpoint: Optional[Dict] = None):
         """chat_template: a layout dict (see DEFAULT_CHAT); a tokenizer with its own Jinja chat_template takes precedence.
         stop_token_ids: applied to every request that does not send its own. max_batch, batch_wait_ms: batching of concurrent
         requests (max_batch=1 serves them one at a time). max_pending: requests admitted at once (waiting or generating); one more
         is refused with HTTP 503 instead of queueing without bound. request_timeout_s: how long a request may wait for its turn
-        and its result (HTTP 504 after that; a request that had not started is skipped, one that had started finishes its batch)."""
+        and its result (HTTP 504 after that; a request that had not started is skipped, one that had started finishes its batch).
+        checkpoint: {"sha256": [...], "schema": ...} of the weights being served, listed on GET /v1/models so that clients can tell
+        which weights answered (only pass what was verified against the files)."""
         self.model, self.tokenizer, self.name = model, tokenizer, model_name
+        self.checkpoint = dict(checkpoint) if checkpoint else None
         self.template = chat_template or DEFAULT_CHAT
         self.cap = max_tokens_cap
         self.max_pending, self.timeout = max(1, int(max_pending)), float(request_timeout_s)
@@ -430,13 +433,14 @@ class EpodeServer:
 
     def _generate_locked(self, prompts, max_tokens, cfg, stops, seed, stop_ids):
         t0 = time.time()
-        texts = generate_text(self.model, self.tokenizer, prompts, max_new_tokens=max_tokens, sampling=cfg, stop=stops, seed=seed,
-                              stop_token_ids=stop_ids)
+        out = generate_text(self.model, self.tokenizer, prompts, max_new_tokens=max_tokens, sampling=cfg, stop=stops, seed=seed,
+                            stop_token_ids=stop_ids, details=True)
         self.metrics.batch(len(prompts), time.time() - t0)
-        return [(t, "length" if self._count(t) >= max_tokens else "stop") for t in texts]
+        return [(d["text"], d["finish_reason"], d["completion_tokens"]) for d in out]    # from the generation, not a re-count of the text
 
     def run(self, prompts: List[str], max_tokens: int, cfg: SamplingConfig, stops: List[str], seed, stop_ids: Tuple[int, ...] = ()):
-        """Returns [(text, finish_reason)]: "stop" when a stop string or an end token ended the text, else "length".
+        """Returns [(text, finish_reason, completion_tokens)]: "stop" when a stop string or an end token ended the text, "length" when
+        the token limit did; the token count is what the model generated.
         Unseeded requests go through the batcher; seeded ones (whose result must not depend on other requests) run alone."""
         args = (max_tokens, cfg, list(stops), None, tuple(stop_ids))
         if seed is not None or self.max_batch == 1:
@@ -504,10 +508,19 @@ class EpodeServer:
             for j in group:
                 j.done.set()
 
-    def stream(self, prompt: str, max_tokens: int, cfg: SamplingConfig, stops: List[str], seed, stop_ids: Tuple[int, ...] = ()):
-        with self.lock:
-            yield from stream_text(self.model, self.tokenizer, prompt, max_new_tokens=max_tokens, sampling=cfg, stop=stops, seed=seed, timeout=600,
-                                   stop_token_ids=stop_ids)
+    def stream(self, prompt: str, max_tokens: int, cfg: SamplingConfig, stops: List[str], seed, stop_ids: Tuple[int, ...] = (), details=None):
+        """Pieces of one completion; waits at most the request timeout for the model (RequestTimeout before any piece)."""
+        if not self.lock.acquire(timeout=self.timeout):
+            raise RequestTimeout(f"the request waited more than {self.timeout:g} s for the model")
+        try:
+            yield from self.stream_locked(prompt, max_tokens, cfg, stops, seed, stop_ids, details)
+        finally:
+            self.lock.release()
+
+    def stream_locked(self, prompt, max_tokens, cfg, stops, seed, stop_ids=(), details=None):
+        """stream() for a caller that already holds self.lock; no wait for a piece is longer than the request timeout."""
+        yield from stream_text(self.model, self.tokenizer, prompt, max_new_tokens=max_tokens, sampling=cfg, stop=stops, seed=seed,
+                               timeout=self.timeout, stop_token_ids=stop_ids, details=details)
 
 
 def _handler(srv: EpodeServer):
@@ -537,7 +550,10 @@ def _handler(srv: EpodeServer):
             if self.path == "/metrics":
                 return self._json(200, dict(srv.metrics.snapshot(srv.jobs.qsize()), in_flight=srv.in_flight, max_pending=srv.max_pending))
             if self.path == "/v1/models":
-                return self._json(200, {"object": "list", "data": [{"id": srv.name, "object": "model", "owned_by": "epode"}]})
+                entry = {"id": srv.name, "object": "model", "owned_by": "epode"}
+                if srv.checkpoint:
+                    entry["checkpoint"] = srv.checkpoint
+                return self._json(200, {"object": "list", "data": [entry]})
             self._error(404, "not found")
 
         def do_POST(self):
@@ -581,22 +597,37 @@ def _handler(srv: EpodeServer):
                     srv.release()
             rid, now = f"{'chatcmpl' if chat else 'cmpl'}-{uuid.uuid4().hex[:24]}", int(time.time())
             p_tok = sum(srv._count(p) for p in prompts)
-            c_tok = sum(srv._count(t) for t, _ in results)
+            c_tok = sum(n for _, _, n in results)
             usage = {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": p_tok + c_tok}
             srv.metrics.request("chat" if chat else "completions", time.time() - t_start, p_tok, c_tok)
             if chat:
                 choices = []
-                for i, (t, r) in enumerate(results):
+                for i, (t, r, _) in enumerate(results):
                     msg, finish = assistant_message(t, r, want_calls)
                     choices.append({"index": i, "message": msg, "finish_reason": finish})
                 return self._json(200, {"id": rid, "object": "chat.completion", "created": now, "model": srv.name,
                                         "choices": choices, "usage": usage})
-            choices = [{"index": i, "text": t, "finish_reason": r, "logprobs": None} for i, (t, r) in enumerate(results)]
+            choices = [{"index": i, "text": t, "finish_reason": r, "logprobs": None} for i, (t, r, _) in enumerate(results)]
             self._json(200, {"id": rid, "object": "text_completion", "created": now, "model": srv.name, "choices": choices, "usage": usage})
 
         def _stream(self, prompt, mt, cfg, stops, seed, chat, stop_ids=(), want_calls=False, t_start=None):
+            """Streams one completion. Every wait (for the model, or for the whole reply when tools are on) ends before the
+            response headers are sent, so a request that times out gets a plain 504, never a broken stream."""
             t_start = t_start or time.time()
+            whole = None
+            if want_calls:
+                whole = srv.run([prompt], mt, cfg, stops, seed, stop_ids)[0]       # RequestTimeout -> 504 in do_POST
+            elif not srv.lock.acquire(timeout=srv.timeout):
+                raise RequestTimeout(f"the request waited more than {srv.timeout:g} s for the model")
+            try:
+                return self._send_stream(prompt, mt, cfg, stops, seed, chat, stop_ids, want_calls, t_start, whole)
+            finally:
+                if not want_calls:
+                    srv.lock.release()
+
+        def _send_stream(self, prompt, mt, cfg, stops, seed, chat, stop_ids, want_calls, t_start, whole):
             first = [None]
+            details = {}
             rid, now = f"{'chatcmpl' if chat else 'cmpl'}-{uuid.uuid4().hex[:24]}", int(time.time())
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -626,7 +657,8 @@ def _handler(srv: EpodeServer):
                 if want_calls:
                     # with tools the reply is generated whole and then sent: whether a piece of text is an answer or the
                     # start of a call is only known at the end, and a call is sent as one complete tool_calls delta
-                    (text, finish), = srv.run([prompt], mt, cfg, stops, seed, stop_ids)
+                    text, finish, ntok = whole
+                    details.update(completion_tokens=ntok)
                     msg, finish = assistant_message(text, finish, True)
                     first[0] = time.time() - t_start
                     if msg.get("content"):
@@ -639,19 +671,20 @@ def _handler(srv: EpodeServer):
                     produced.append(text)
                 else:
                     t_gen = time.time()
-                    for piece in srv.stream(prompt, mt, cfg, stops, seed, stop_ids):
+                    for piece in srv.stream_locked(prompt, mt, cfg, stops, seed, stop_ids, details):
                         if first[0] is None:
                             first[0] = time.time() - t_start
                         produced.append(piece)
                         send(chunk(piece))
                     srv.metrics.batch(1, time.time() - t_gen)
-                    finish = "length" if srv._count("".join(produced)) >= mt else "stop"
+                    finish = details.get("finish_reason", "stop")                     # from the generation itself
                     send(chunk(None, finish))
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            srv.metrics.request("chat" if chat else "completions", time.time() - t_start, srv._count(prompt), srv._count("".join(produced)),
+            srv.metrics.request("chat" if chat else "completions", time.time() - t_start, srv._count(prompt),
+                                details.get("completion_tokens", srv._count("".join(produced))),
                                 ttft=first[0], stream=True)
             self.close_connection = True
 
@@ -679,6 +712,8 @@ def main(argv=None) -> int:
                                      "config shipped with the package)")
     ap.add_argument("--tokenizer", help="tokenizer.json (default: tokenizer.json in the checkpoint folder)")
     ap.add_argument("--cpu", action="store_true", help="run on the CPU in float32, no GPU: for small models such as Tiny Epode")
+    ap.add_argument("--no-verify", action="store_true", help="do not check the folder against its epode_checkpoint.json (reads every weight "
+                                                             "file once); the server then reports no weights identity")
     ap.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 only behind your own access control")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--name", default="odyssey-15b")
@@ -707,6 +742,15 @@ def main(argv=None) -> int:
     tokenizer = a.tokenizer or os.path.join(a.ckpt, "tokenizer.json")
     if not os.path.isfile(tokenizer):
         ap.error(f"no tokenizer: pass --tokenizer (there is no {tokenizer})")
+    checkpoint = None
+    if os.path.isfile(manifest) and not a.no_verify:               # the weights' identity, checked against the files, for /v1/models
+        from .checkpoint import verify
+        problems = verify(a.ckpt)
+        if problems:
+            ap.error("the checkpoint does not match its manifest: " + "; ".join(problems[:3]) + " (or pass --no-verify)")
+        with open(manifest) as f:
+            man = json.load(f)
+        checkpoint = {"schema": man.get("schema"), "sha256": [w["sha256"] for w in man.get("weights", [])]}
     model, tok = load_odyssey(a.ckpt, cfg, tokenizer, cpu=a.cpu)
     if a.chat_template:
         with open(a.chat_template) as f:
@@ -714,7 +758,7 @@ def main(argv=None) -> int:
     stop_ids = tuple(int(x) for x in a.stop_token_ids.split(",")) if a.stop_token_ids else (EPODE_STOP_IDS if a.chat_format == "epode" else ())
     httpd = serve(model, tok, a.host, a.port, model_name=a.name, max_tokens_cap=a.max_tokens,
                   chat_template=EPODE_CHAT if a.chat_format == "epode" else None, stop_token_ids=stop_ids, max_batch=a.max_batch,
-                  batch_wait_ms=a.batch_wait_ms, max_pending=a.max_pending, request_timeout_s=a.request_timeout)
+                  batch_wait_ms=a.batch_wait_ms, max_pending=a.max_pending, request_timeout_s=a.request_timeout, checkpoint=checkpoint)
     print(f"serving {a.name} on http://{a.host}:{a.port}/v1", flush=True)
     try:
         httpd.serve_forever()

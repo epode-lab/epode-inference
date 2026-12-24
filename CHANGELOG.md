@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `finish_reason` and `completion_tokens` come from the generation itself (`generate_text(..., details=True)`, `stream_text(...,
+  details=)`), not from encoding the decoded text again.
+- Streamed requests wait for the model at most the request timeout, before any byte is sent (a plain 504, not a broken stream).
+  This includes streamed requests with tools, which are generated whole first.
+
+- `GET /v1/models` lists `checkpoint: {"schema", "sha256"}` for weights loaded from a folder with an `epode_checkpoint.json`. The
+  command line checks the folder against its manifest before serving (a mismatch stops it; `--no-verify` skips the check and
+  lists nothing). `EpodeServer(checkpoint=...)`.
+
 Correctness (each with a test):
 
 - **The default token budget respects the cap**: 256 or the cap if lower (it was 256 even with `--max-tokens 64`). A budget must be

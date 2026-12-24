@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-25)
 
 - `finish_reason` and `completion_tokens` come from the generation itself (`generate_text(..., details=True)`, `stream_text(...,
   details=)`), not from encoding the decoded text again.

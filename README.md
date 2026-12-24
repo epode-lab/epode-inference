@@ -8,7 +8,7 @@ Inference for the [Epode](https://github.com/epode-lab/epode) language models. M
 From a release wheel, with one command (Python 3.10 to 3.12; the releases list the wheel of each version with its `SHA256SUMS`):
 
 ```bash
-pip install https://github.com/epode-lab/epode-inference/releases/download/v0.2.0/epode_infer-0.2.0-py3-none-any.whl
+pip install https://github.com/epode-lab/epode-inference/releases/download/v0.3.0/epode_infer-0.3.0-py3-none-any.whl
 ```
 
 Install PyTorch for your CUDA (or CPU) build first; the Marlin 4-bit expert kernel needs the `[marlin]` extra (vLLM).

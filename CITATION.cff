@@ -8,8 +8,8 @@ authors:
     affiliation: "School of Computer Science, University of Birmingham"
 repository-code: "https://github.com/epode-lab/epode-inference"
 license: Apache-2.0
-date-released: 2026-12-24
-version: "0.2.0"
+date-released: 2026-12-25
+version: "0.3.0"
 keywords:
   - inference
   - quantization
